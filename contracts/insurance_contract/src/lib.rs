@@ -38,6 +38,8 @@ mod gas_profiling;
 mod types;
 
 mod caller_bound_tests;
+#[cfg(test)]
+mod claim_yield_slash_tests;
 
 pub use errors::InsuranceError;
 pub use types::{
@@ -430,7 +432,7 @@ impl InsuranceContract {
             return Err(InsuranceError::BelowMinimum);
         }
 
-        let token_client = token::Client::new(&env, &Storage::get_token(&env));
+        let token_client = token::Client::new(&env, &Storage::get_token(&env)?);
         if token_client.balance(&contributor) < amount {
             return Err(InsuranceError::InsufficientFunds);
         }
@@ -1452,7 +1454,7 @@ mod tests {
         s.client.vote(&gov1, &id, &true);
         s.client.vote(&gov2, &id, &true);
 
-        let result = s.client.try_execute_payout(&id);
+        let result = s.client.try_execute_payout(&gov1, &id);
         assert!(result.is_err());
     }
 
@@ -1544,8 +1546,10 @@ mod tests {
         let claimant = Address::generate(&s.env);
         let desc = String::from_str(&s.env, "Pending claim");
         let id = s.client.submit_claim(&claimant, &desc, &100_i128);
+        let gov = Address::generate(&s.env);
+        s.client.add_governor(&s.admin, &gov);
         // No votes cast — claim is still Pending
-        let result = s.client.try_execute_payout(&id);
+        let result = s.client.try_execute_payout(&gov, &id);
         assert!(result.is_err());
     }
 
@@ -1806,10 +1810,10 @@ mod tests {
         s.client.vote(&gov1, &id, &true);
         s.client.vote(&gov2, &id, &true);
 
-        s.client.execute_payout(&id);
+        s.client.execute_payout(&gov1, &id);
 
         // Status is now Paid; second call must be rejected.
-        let result = s.client.try_execute_payout(&id);
+        let result = s.client.try_execute_payout(&gov1, &id);
         assert!(result.is_err());
 
         // Claimant received exactly one payout.

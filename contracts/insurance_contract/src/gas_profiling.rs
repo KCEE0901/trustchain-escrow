@@ -150,7 +150,7 @@ mod gas_profiling {
         s.client.vote(&g2, &claim_id, &true);
 
         s.env.budget().reset_default();
-        s.client.execute_payout(&claim_id);
+        s.client.execute_payout(&g1, &claim_id);
         print(
             "execute_payout",
             s.env.budget().cpu_instruction_cost(),
