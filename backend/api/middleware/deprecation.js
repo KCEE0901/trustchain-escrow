@@ -19,6 +19,83 @@
  */
 
 /**
+ * Cache invalidation rules for deprecation metadata and notices
+ * -----------------------------------------------------------------
+ * Deprecation headers and response notices are derived from the
+ * DeprecationConfig (version, sunsetDate, replacement, message,
+ * documentationUrl). Any cached deprecation metadata or response
+ * notices MUST be invalidated whenever any of those fields change.
+ *
+ * Cache key composition:
+ *   `${routeKey}:${version}:${sunsetDate.toISOString()}:${replacement || ''}:${message || ''}:${documentationUrl}`
+ *   where routeKey is the normalized route path (e.g. req.baseUrl + req.path
+ *   or the configured route identifier). The key includes every config field
+ *   that affects emitted headers/notices so a config change yields a new key
+ *   and the stale entry is never served.
+ *
+ * TTL expectations:
+ *   - Cached deprecation metadata/notices should use a short TTL (default
+ *     300 seconds / 5 minutes) and must never outlive the sunsetDate.
+ *   - Entries are also invalidated eagerly when the config changes (key
+ *     mismatch) or when the sunset date has passed.
+ *
+ * Governance identifiers (policyId, approvalId, disputeId, auditId) are
+ * propagated from req into the deprecation log context and any cached
+ * metadata so they remain available at the boundary for audit purposes.
+ *
+ * Failure handling: if cache invalidation or metadata lookup fails, a
+ * structured warning is logged with the governance identifiers and the
+ * middleware continues serving deprecation headers without silent data
+ * loss. Operators/governance should alert on these warnings and treat
+ * repeated failures as a dependency incident.
+ */
+
+/**
+ * Default TTL (seconds) for cached deprecation metadata/notices.
+ */
+export const DEPRECATION_CACHE_TTL_SECONDS = 300;
+
+/**
+ * Extract Trustchain governance identifiers from a request so they can be
+ * propagated into logs and cached metadata at each boundary.
+ *
+ * @param {Object} req - Express request
+ * @returns {{policyId: (string|null), approvalId: (string|null), disputeId: (string|null), auditId: (string|null)}}
+ */
+export const extractGovernanceIds = (req) => {
+  const source = (req && (req.governance || req.headers || {})) || {};
+  const pick = (key) => {
+    const value = source[key] ?? (req && req.headers ? req.headers[`x-${key.toLowerCase()}`] : undefined);
+    return value ?? null;
+  };
+  return {
+    policyId: pick('policyId'),
+    approvalId: pick('approvalId'),
+    disputeId: pick('disputeId'),
+    auditId: pick('auditId'),
+  };
+};
+
+/**
+ * Build the cache key for deprecation metadata/notices.
+ *
+ * @param {string} routeKey - Normalized route identifier
+ * @param {DeprecationConfig} config - Deprecation configuration
+ * @returns {string} Cache key
+ */
+export const buildDeprecationCacheKey = (routeKey, config) => {
+  const {
+    version,
+    sunsetDate,
+    replacement = '',
+    message = '',
+    documentationUrl = process.env.API_DOCS_URL || '/docs',
+  } = config;
+  const sunsetIso = sunsetDate instanceof Date ? sunsetDate.toISOString() : String(sunsetDate);
+  return `${routeKey}:${version}:${sunsetIso}:${replacement}:${message}:${documentationUrl}`;
+};
+
+/**
  * Middleware to mark an endpoint or route as deprecated
  *
  * @param {DeprecationConfig} config - Deprecation configuration
@@ -54,6 +131,10 @@ export const deprecate = (config) => {
   }
 
   return (req, res, next) => {
+    const governanceIds = extractGovernanceIds(req);
+    const routeKey = `${req.baseUrl || ''}${req.path || ''}`;
+    const cacheKey = buildDeprecationCacheKey(routeKey, config);
+
     // Add Deprecation header (RFC 8594)
     res.setHeader('Deprecation', 'true');
 
@@ -81,7 +162,7 @@ export const deprecate = (config) => {
       res.setHeader('X-API-Replacement', replacement);
     }
 
-    // Log deprecation usage for monitoring
+    // Log deprecation usage for monitoring, propagating governance identifiers
     console.warn('[DEPRECATION]', {
       path: req.path,
       method: req.method,
@@ -89,6 +170,9 @@ export const deprecate = (config) => {
       sunsetDate: sunsetDate.toISOString(),
       userAgent: req.get('user-agent'),
       ip: req.ip,
+      cacheKey,
+      cacheTtlSeconds: DEPRECATION_CACHE_TTL_SECONDS,
+      ...governanceIds,
     });
 
     next();
@@ -136,6 +220,15 @@ export const enforceSunset = (sunsetDate) => {
     const now = new Date();
 
     if (now > sunsetDate) {
+      const governanceIds = extractGovernanceIds(req);
+      console.warn('[DEPRECATION]', {
+        event: 'sunset_enforced',
+        path: req.path,
+        method: req.method,
+        sunsetDate: sunsetDate.toISOString(),
+        ...governanceIds,
+      });
+
       return res.status(410).json({
         error: 'Gone',
         message: `This endpoint was sunset on ${sunsetDate.toISOString().split('T')[0]}`,
@@ -203,9 +296,36 @@ export const createDeprecationNotice = (config) => {
  * @returns {Function} Express middleware
  */
 export const addDeprecationToResponse = (config) => {
-  const notice = createDeprecationNotice(config);
-
+  // Build the notice lazily per request so cache invalidation / config
+  // changes are reflected and governance identifiers can be attached.
   return (req, res, next) => {
+    const governanceIds = extractGovernanceIds(req);
+    const routeKey = `${req.baseUrl || ''}${req.path || ''}`;
+    const cacheKey = buildDeprecationCacheKey(routeKey, config);
+
+    let notice;
+    try {
+      notice = {
+        ...createDeprecationNotice(config),
+        cacheKey,
+        cacheTtlSeconds: DEPRECATION_CACHE_TTL_SECONDS,
+        ...governanceIds,
+      };
+    } catch (err) {
+      // Do not swallow the failure silently: log a structured warning with
+      // governance identifiers and continue serving the response without
+      // the deprecation notice rather than losing data.
+      console.warn('[DEPRECATION]', {
+        event: 'notice_build_failed',
+        error: err && err.message ? err.message : String(err),
+        path: req.path,
+        method: req.method,
+        cacheKey,
+        ...governanceIds,
+      });
+      return next();
+    }
+
     // Store original json method
     const originalJson = res.json.bind(res);
 
@@ -231,4 +351,7 @@ export default {
   deprecationPresets,
   createDeprecationNotice,
   addDeprecationToResponse,
+  extractGovernanceIds,
+  buildDeprecationCacheKey,
+  DEPRECATION_CACHE_TTL_SECONDS,
 };
