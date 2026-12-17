@@ -109,6 +109,69 @@ class SlidingWindowStore {
 // Module-level shared store (single instance per process).
 const slidingStore = new SlidingWindowStore();
 
+// ── Governance context & failure telemetry ────────────────────────────────────
+
+/**
+ * Extract Trustchain governance identifiers from the request so they remain
+ * available at every boundary (validation, authorization, dependency failure).
+ * @param {object} req
+ * @returns {{ policyId: string|null, approvalId: string|null, disputeId: string|null, auditId: string|null }}
+ */
+export function extractGovernanceContext(req) {
+  const headers = (req && req.headers) || {};
+  const pick = (value) =>
+    typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+  return {
+    policyId: pick(req?.policyId ?? headers['x-policy-id']),
+    approvalId: pick(req?.approvalId ?? headers['x-approval-id']),
+    disputeId: pick(req?.disputeId ?? headers['x-dispute-id']),
+    auditId: pick(req?.auditId ?? headers['x-audit-id']),
+  };
+}
+
+/**
+ * Emit structured failure telemetry for rate-limiter boundaries.
+ * Never throws — telemetry must not mask the original failure.
+ * @param {string} event
+ * @param {object} details
+ */
+export function emitRateLimitFailureTelemetry(event, details = {}) {
+  try {
+    const record = {
+      level: 'error',
+      component: 'rateLimiter',
+      event,
+      timestamp: new Date().toISOString(),
+      ...details,
+    };
+    // eslint-disable-next-line no-console
+    console.error(JSON.stringify(record));
+  } catch {
+    // Swallow telemetry errors — never mask the original failure.
+  }
+}
+
+function _isPositiveFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * Validate limiter configuration at the middleware boundary.
+ * @returns {string|null} error message, or null when valid
+ */
+function _validateLimiterConfig({ windowMs, max, burstMax, burstWindowMs }) {
+  if (!_isPositiveFinite(windowMs)) return 'windowMs must be a positive finite number';
+  if (!_isPositiveFinite(max)) return 'max must be a positive finite number';
+  if (burstMax !== undefined && !_isPositiveFinite(burstMax)) {
+    return 'burstMax must be a positive finite number';
+  }
+  if (!_isPositiveFinite(burstWindowMs)) {
+    return 'burstWindowMs must be a positive finite number';
+  }
+  return null;
+}
+=======
+
 // ── Adaptive load tracking ────────────────────────────────────────────────────
 
 let _adaptiveErrorRate = 0;
@@ -180,6 +243,17 @@ export function createSlidingWindowRateLimiter({
   message = 'Too many requests, please try again later.',
   keyGenerator,
 } = {}) {
+  const configError = _validateLimiterConfig({ windowMs, max, burstMax, burstWindowMs });
+  if (configError) {
+    emitRateLimitFailureTelemetry('rate_limiter.invalid_config', {
+      reason: configError,
+      windowMs,
+      max,
+      burstMax,
+      burstWindowMs,
+    });
+  }
+
   const defaultKeyGen = (req) => {
     if (req.user?.id) return `${prefix}:user:${req.user.id}`;
     if (req.headers['x-user-id']) return `${prefix}:user:${req.headers['x-user-id']}`;
@@ -188,41 +262,114 @@ export function createSlidingWindowRateLimiter({
   const getKey = keyGenerator || defaultKeyGen;
 
   return (req, res, next) => {
+    const governance = extractGovernanceContext(req);
+
+    // ── Configuration validation (fail closed) ──────────────────────────────
+    if (configError) {
+      emitRateLimitFailureTelemetry('rate_limiter.invalid_config', {
+        reason: configError,
+        ...governance,
+      });
+      return res.status(500).json({
+        error: 'Rate limiter configuration error',
+        code: 'RATE_LIMITER_CONFIG_ERROR',
+      });
+    }
+
+    // ── Request identity validation ─────────────────────────────────────────
+    if (req.user !== undefined && req.user !== null && typeof req.user !== 'object') {
+      emitRateLimitFailureTelemetry('rate_limiter.invalid_identity', {
+        reason: 'req.user must be an object',
+        ...governance,
+      });
+      return res.status(400).json({
+        error: 'Invalid user identity',
+        code: 'INVALID_USER_IDENTITY',
+      });
+    }
+    if (req.headers && typeof req.headers !== 'object') {
+      emitRateLimitFailureTelemetry('rate_limiter.invalid_headers', {
+        reason: 'req.headers must be an object',
+        ...governance,
+      });
+      return res.status(400).json({
+        error: 'Invalid request headers',
+        code: 'INVALID_REQUEST_HEADERS',
+      });
+    }
+
+    // ── Key derivation validation ───────────────────────────────────────────
+    let key;
+    try {
+      key = getKey(req);
+    } catch (err) {
+      emitRateLimitFailureTelemetry('rate_limiter.key_generator_failure', {
+        reason: err?.message || 'keyGenerator threw',
+        ...governance,
+      });
+      return res.status(500).json({
+        error: 'Rate limiter key derivation failed',
+        code: 'RATE_LIMITER_KEY_ERROR',
+      });
+    }
+    if (typeof key !== 'string' || key.trim().length === 0) {
+      emitRateLimitFailureTelemetry('rate_limiter.invalid_key', {
+        reason: 'keyGenerator must return a non-empty string',
+        ...governance,
+      });
+      return res.status(400).json({
+        error: 'Invalid rate limit key',
+        code: 'INVALID_RATE_LIMIT_KEY',
+      });
+    }
+
     const now = Date.now();
-    const key = getKey(req);
     const effectiveMax = adaptive ? Math.floor(max * _getAdaptiveFactor()) : max;
 
-    // ── Burst check: short-window spike protection ──────────────────────────
-    if (burstMax !== undefined) {
-      const burstKey = `${key}:burst`;
-      const burstCount = slidingStore.count(burstKey, burstWindowMs, now);
-      if (burstCount >= burstMax) {
-        res.set('Retry-After', String(Math.ceil(burstWindowMs / 1000)));
-        res.set('X-RateLimit-Limit', String(effectiveMax));
-        res.set('X-RateLimit-Remaining', '0');
-        return res
-          .status(429)
-          .json({ error: message, code: 'RATE_LIMIT_EXCEEDED', reason: 'burst' });
+    try {
+      // ── Burst check: short-window spike protection ────────────────────────
+      if (burstMax !== undefined) {
+        const burstKey = `${key}:burst`;
+        const burstCount = slidingStore.count(burstKey, burstWindowMs, now);
+        if (burstCount >= burstMax) {
+          res.set('Retry-After', String(Math.ceil(burstWindowMs / 1000)));
+          res.set('X-RateLimit-Limit', String(effectiveMax));
+          res.set('X-RateLimit-Remaining', '0');
+          return res
+            .status(429)
+            .json({ error: message, code: 'RATE_LIMIT_EXCEEDED', reason: 'burst' });
+        }
+        slidingStore.record(burstKey, burstWindowMs, now);
       }
-      slidingStore.record(burstKey, burstWindowMs, now);
+
+      // ── Sliding window check ──────────────────────────────────────────────
+      const count = slidingStore.count(key, windowMs, now);
+
+      res.set('X-RateLimit-Limit', String(effectiveMax));
+      res.set('X-RateLimit-Remaining', String(Math.max(0, effectiveMax - count - 1)));
+      res.set('X-RateLimit-Reset', String(Math.ceil((now + windowMs) / 1000)));
+
+      if (count >= effectiveMax) {
+        const oldest = slidingStore.oldest(key);
+        const retryAfterMs = oldest ? oldest + windowMs - now : windowMs;
+        res.set('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+        res.set('X-RateLimit-Remaining', '0');
+        return res.status(429).json({ error: message, code: 'RATE_LIMIT_EXCEEDED' });
+      }
+
+      slidingStore.record(key, windowMs, now);
+    } catch (err) {
+      // Dependency (store) failure — fail closed with structured telemetry.
+      emitRateLimitFailureTelemetry('rate_limiter.store_failure', {
+        reason: err?.message || 'store failure',
+        ...governance,
+      });
+      return res.status(503).json({
+        error: 'Rate limiter dependency unavailable',
+        code: 'RATE_LIMITER_DEPENDENCY_ERROR',
+      });
     }
 
-    // ── Sliding window check ────────────────────────────────────────────────
-    const count = slidingStore.count(key, windowMs, now);
-
-    res.set('X-RateLimit-Limit', String(effectiveMax));
-    res.set('X-RateLimit-Remaining', String(Math.max(0, effectiveMax - count - 1)));
-    res.set('X-RateLimit-Reset', String(Math.ceil((now + windowMs) / 1000)));
-
-    if (count >= effectiveMax) {
-      const oldest = slidingStore.oldest(key);
-      const retryAfterMs = oldest ? oldest + windowMs - now : windowMs;
-      res.set('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
-      res.set('X-RateLimit-Remaining', '0');
-      return res.status(429).json({ error: message, code: 'RATE_LIMIT_EXCEEDED' });
-    }
-
-    slidingStore.record(key, windowMs, now);
     next();
   };
 }
@@ -267,9 +414,24 @@ export function createPerUserRateLimiter({
 
   // Dynamic — resolve tier limits on each request
   return (req, res, next) => {
+    const governance = extractGovernanceContext(req);
     const tier = req.user?.tier ?? DEFAULT_TIER;
     const max = getLimitForTier(tier);
     const burstMax = getBurstLimitForTier(tier);
+
+    if (!_isPositiveFinite(max) || !_isPositiveFinite(burstMax)) {
+      emitRateLimitFailureTelemetry('rate_limiter.invalid_tier_limits', {
+        reason: 'tier limits must be positive finite numbers',
+        tier,
+        max,
+        burstMax,
+        ...governance,
+      });
+      return res.status(500).json({
+        error: 'Rate limiter configuration error',
+        code: 'RATE_LIMITER_CONFIG_ERROR',
+      });
+    }
 
     createSlidingWindowRateLimiter({
       windowMs: RATE_LIMIT_WINDOW_MS,
