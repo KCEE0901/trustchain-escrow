@@ -107,6 +107,7 @@ router.post(
 
 router.patch(
   '/appeals/:appealId',
+  checkPermission(ROLES.ARBITRATOR, 'review_appeal'),
   requireMfa,
   invalidateOn({ tags: ['disputes'] }),
   disputeController.patchAppeal,
