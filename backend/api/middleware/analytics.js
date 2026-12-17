@@ -12,11 +12,21 @@
  * ## Configuration (environment variables)
  *   ANALYTICS_FLUSH_INTERVAL_MS  – how often to flush to DB (default 10_000)
  *   ANALYTICS_DB_URL             – InfluxDB / TimescaleDB connection string
+ *   ANALYTICS_IDEMPOTENCY_TTL_MS – TTL for governance idempotency keys (default 300_000)
+ *   ANALYTICS_IDEMPOTENCY_MAX   – max retained idempotency keys (default 1_000)
+ *
+ * ## Governance idempotency
+ *   Requests on the admin threshold governance path carry an idempotency key
+ *   (`Idempotency-Key` header, or a hash of method + path + governance ids).
+ *   Duplicate keys within the TTL window are not double-counted; the original
+ *   response is preserved and a replay marker is attached. Governance context
+ *   (policyId, approvalId, disputeId, auditId) is carried into recorded metrics.
  *
  * @module middleware/analytics
  */
 
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
 import { getLogger } from '../../config/logger.js';
 
 // ── In-memory metric store ────────────────────────────────────────────────────
@@ -40,6 +50,132 @@ const globalCounters = {
   totalErrors: 0, // 4xx + 5xx
   totalLatencyMs: 0,
 };
+
+// ── Governance idempotency store ──────────────────────────────────────────────
+
+const IDEMPOTENCY_TTL_MS = Number(process.env.ANALYTICS_IDEMPOTENCY_TTL_MS ?? 300_000);
+const IDEMPOTENCY_MAX = Number(process.env.ANALYTICS_IDEMPOTENCY_MAX ?? 1_000);
+
+/**
+ * Bounded in-memory idempotency store.
+ * @type {Map<string, {expiresAt: number, statusCode: number, governance: GovernanceContext}>}
+ */
+const idempotencyStore = new Map();
+
+/**
+ * @typedef {Object} GovernanceContext
+ * @property {string|null} policyId
+ * @property {string|null} approvalId
+ * @property {string|null} disputeId
+ * @property {string|null} auditId
+ */
+
+/**
+ * Extract governance identifiers from the request boundary.
+ * Accepts headers, params, query, or body values; never throws.
+ *
+ * @param {import('express').Request} req
+ * @returns {GovernanceContext}
+ */
+function extractGovernanceContext(req) {
+  const pick = (name) => {
+    const headerName = `x-${name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    const value =
+      req.headers?.[headerName] ??
+      req.params?.[name] ??
+      req.query?.[name] ??
+      req.body?.[name];
+    if (value === undefined || value === null) return null;
+    const str = String(value).trim();
+    return str.length > 0 ? str : null;
+  };
+
+  return {
+    policyId: pick('policyId'),
+    approvalId: pick('approvalId'),
+    disputeId: pick('disputeId'),
+    auditId: pick('auditId'),
+  };
+}
+
+/**
+ * Determine whether a request targets the admin threshold governance path.
+ *
+ * @param {import('express').Request} req
+ * @returns {boolean}
+ */
+function isGovernancePath(req) {
+  const rawPath = req.originalUrl?.split('?')[0] ?? req.path ?? '';
+  return /\/admin\/threshold/i.test(rawPath) || /\/governance\//i.test(rawPath);
+}
+
+/**
+ * Derive an idempotency key for a governance request.
+ * Prefers the explicit `Idempotency-Key` header; otherwise hashes the
+ * method, path, and governance identifiers.
+ *
+ * @param {import('express').Request} req
+ * @param {GovernanceContext} governance
+ * @returns {string}
+ */
+function deriveIdempotencyKey(req, governance) {
+  const headerKey = req.headers?.['idempotency-key'];
+  if (typeof headerKey === 'string' && headerKey.trim().length > 0) {
+    return `hdr:${headerKey.trim()}`;
+  }
+  const rawPath = req.originalUrl?.split('?')[0] ?? req.path ?? '';
+  const material = [
+    req.method ?? '',
+    rawPath,
+    governance.policyId ?? '',
+    governance.approvalId ?? '',
+    governance.disputeId ?? '',
+    governance.auditId ?? '',
+  ].join('|');
+  return `hash:${createHash('sha256').update(material).digest('hex')}`;
+}
+
+/**
+ * Look up an unexpired idempotency entry, pruning expired entries.
+ *
+ * @param {string} key
+ * @returns {{expiresAt: number, statusCode: number, governance: GovernanceContext}|null}
+ */
+function getIdempotencyEntry(key) {
+  const now = Date.now();
+  const entry = idempotencyStore.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    idempotencyStore.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+/**
+ * Store an idempotency entry, enforcing the bounded size (evicting oldest).
+ *
+ * @param {string} key
+ * @param {number} statusCode
+ * @param {GovernanceContext} governance
+ */
+function setIdempotencyEntry(key, statusCode, governance) {
+  const now = Date.now();
+  // Prune expired entries first.
+  for (const [k, v] of idempotencyStore) {
+    if (v.expiresAt <= now) idempotencyStore.delete(k);
+  }
+  while (idempotencyStore.size >= IDEMPOTENCY_MAX) {
+    const oldestKey = idempotencyStore.keys().next().value;
+    if (oldestKey === undefined) break;
+    idempotencyStore.delete(oldestKey);
+  }
+  idempotencyStore.set(key, {
+    expiresAt: now + IDEMPOTENCY_TTL_MS,
+    statusCode,
+    governance,
+  });
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -84,8 +220,9 @@ function getOrCreate(key) {
  * @param {string} rawPath
  * @param {number} statusCode
  * @param {number} durationMs
+ * @param {GovernanceContext} [governance]
  */
-function record(method, rawPath, statusCode, durationMs) {
+function record(method, rawPath, statusCode, durationMs, governance) {
   const route = normalisePath(rawPath);
   const key = `${method} ${route}`;
   const m = getOrCreate(key);
@@ -98,6 +235,18 @@ function record(method, rawPath, statusCode, durationMs) {
   const sc = String(statusCode);
   m.statusCodes[sc] = (m.statusCodes[sc] ?? 0) + 1;
   m.methods[method] = (m.methods[method] ?? 0) + 1;
+
+  // Carry governance identifiers into per-route metrics when present.
+  if (governance) {
+    if (!m.governance) m.governance = {};
+    for (const field of ['policyId', 'approvalId', 'disputeId', 'auditId']) {
+      const value = governance[field];
+      if (value) {
+        if (!m.governance[field]) m.governance[field] = {};
+        m.governance[field][value] = (m.governance[field][value] ?? 0) + 1;
+      }
+    }
+  }
 
   globalCounters.totalRequests += 1;
   globalCounters.totalLatencyMs += durationMs;
@@ -198,6 +347,7 @@ export function reset() {
   globalCounters.totalRequests = 0;
   globalCounters.totalErrors = 0;
   globalCounters.totalLatencyMs = 0;
+  idempotencyStore.clear();
 }
 
 // ── Middleware ────────────────────────────────────────────────────────────────
@@ -213,6 +363,56 @@ export function reset() {
 const analyticsMiddleware = (req, res, next) => {
   const startMs = performance.now();
 
+  // Governance context is captured at the request boundary so it survives
+  // into the deferred recording step and the idempotency store.
+  const governance = extractGovernanceContext(req);
+  req.governanceContext = governance;
+
+  let idempotencyKey = null;
+  if (isGovernancePath(req)) {
+    try {
+      idempotencyKey = deriveIdempotencyKey(req, governance);
+    } catch (err) {
+      // Dependency failure while deriving the key: fail explicitly rather
+      // than silently dropping governance context.
+      getLogger().warn({
+        message: 'analytics_idempotency_key_error',
+        error: err?.message,
+        policyId: governance.policyId,
+        approvalId: governance.approvalId,
+        disputeId: governance.disputeId,
+        auditId: governance.auditId,
+      });
+      res.status(503).json({
+        error: 'ANALYTICS_IDEMPOTENCY_UNAVAILABLE',
+        message: 'Unable to derive idempotency key for governance request.',
+        policyId: governance.policyId,
+        approvalId: governance.approvalId,
+        disputeId: governance.disputeId,
+        auditId: governance.auditId,
+      });
+      return;
+    }
+
+    const existing = getIdempotencyEntry(idempotencyKey);
+    if (existing) {
+      // Duplicate governance request: preserve the original response and
+      // skip double-counting. Signal replay via headers.
+      res.setHeader('Idempotency-Replayed', 'true');
+      res.setHeader('Idempotency-Key', idempotencyKey);
+      res.status(existing.statusCode || 200).json({
+        error: 'ANALYTICS_IDEMPOTENCY_CONFLICT',
+        message: 'Duplicate governance request detected; original response preserved.',
+        replayed: true,
+        policyId: governance.policyId,
+        approvalId: governance.approvalId,
+        disputeId: governance.disputeId,
+        auditId: governance.auditId,
+      });
+      return;
+    }
+  }
+
   res.on('finish', () => {
     const durationMs = performance.now() - startMs;
     const rawPath = req.originalUrl?.split('?')[0] ?? req.path;
@@ -223,8 +423,12 @@ const analyticsMiddleware = (req, res, next) => {
     const tenantPrefix = req.tenant?.slug ? `[${req.tenant.slug}] ` : '';
     const path = `${tenantPrefix}${rawPath}`;
 
+    if (idempotencyKey) {
+      setIdempotencyEntry(idempotencyKey, res.statusCode, governance);
+    }
+
     // Defer recording to avoid blocking the response
-    setImmediate(() => record(req.method, path, res.statusCode, durationMs));
+    setImmediate(() => record(req.method, path, res.statusCode, durationMs, governance));
   });
 
   next();
