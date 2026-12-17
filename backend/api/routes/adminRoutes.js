@@ -19,6 +19,20 @@ import cache from '../../lib/cache.js';
 // Apply admin authentication to all routes in this file
 router.use(adminAuth);
 
+const requireAuditableAdmin = (req, res, next) => {
+  if (!req.admin?.adminId) {
+    return res.status(403).json({
+      error: {
+        code: 'ADMIN_ID_REQUIRED',
+        message: 'An authenticated admin identity is required for this action',
+        requestId: req.id || req.headers['x-request-id'] || null,
+      },
+    });
+  }
+  req.auditContext = { actor: req.admin.adminId, requestId: req.id || null };
+  next();
+};
+
 // ── Auth ─────────────────────────────────────────────────────────────────────
 /**
  * @route  POST /api/admin/auth/login
@@ -63,7 +77,7 @@ router.get('/users/:address', adminController.getUserDetail);
  * @body   { reason: string }
  * @security Requires MFA verification
  */
-router.post('/users/:address/suspend', requireMfa, adminController.suspendUser);
+router.post('/users/:address/suspend', requireAuditableAdmin, requireMfa, adminController.suspendUser);
 
 /**
  * @route  POST /api/admin/users/:address/ban
@@ -71,7 +85,7 @@ router.post('/users/:address/suspend', requireMfa, adminController.suspendUser);
  * @body   { reason: string }
  * @security Requires MFA verification
  */
-router.post('/users/:address/ban', requireMfa, adminController.banUser);
+router.post('/users/:address/ban', requireAuditableAdmin, requireMfa, adminController.banUser);
 
 // ── Disputes ───────────────────────────────────────────────────────────────────
 /**
@@ -91,7 +105,7 @@ router.get('/disputes/pending', (req, res, next) => {
  * @body   { clientAmount: string, freelancerAmount: string, notes: string }
  * @security Requires MFA verification
  */
-router.post('/disputes/:id/resolve', requireMfa, adminController.resolveDispute);
+router.post('/disputes/:id/resolve', requireAuditableAdmin, requireMfa, adminController.resolveDispute);
 
 // ── Settings & Fees ────────────────────────────────────────────────────────────
 /**

@@ -14,6 +14,9 @@ import auditService from '../../services/auditService.js';
 const router = express.Router();
 router.use(adminAuth);
 
+const errorResponse = (res, status, code, message, requestId) =>
+  res.status(status).json({ error: { code, message, requestId: requestId || null } });
+
 /**
  * @route  GET /api/audit
  * @desc   Search audit logs with optional filters and pagination.
@@ -24,7 +27,7 @@ router.get('/', async (req, res) => {
     const result = await auditService.search(req.query);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    errorResponse(res, 500, 'AUDIT_SEARCH_FAILED', err.message, req.id);
   }
 });
 
@@ -41,7 +44,7 @@ router.get('/export', async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(csv);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    errorResponse(res, 500, 'AUDIT_EXPORT_FAILED', err.message, req.id);
   }
 });
 
