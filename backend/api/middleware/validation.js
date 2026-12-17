@@ -4,17 +4,123 @@ import { validationResult, query, param, body } from 'express-validator';
 const U64_MAX = 18446744073709551615n;
 
 /**
+ * Governance identifiers that must remain available at every API boundary so that
+ * policy, approval, dispute, and audit context is never lost when a request is
+ * rejected or a dependency fails.
+ */
+export const GOVERNANCE_ID_FIELDS = Object.freeze([
+  'policyId',
+  'approvalId',
+  'disputeId',
+  'auditId',
+]);
+
+/**
+ * Extracts governance identifiers from the request (params, query, body, or an
+ * already-populated `req.governanceContext`) without mutating the source objects.
+ *
+ * @param {import('express').Request} req
+ * @returns {{ policyId: string|null, approvalId: string|null, disputeId: string|null, auditId: string|null }}
+ */
+export function extractGovernanceIds(req) {
+  const existing = (req && req.governanceContext) || {};
+  const sources = [req && req.params, req && req.query, req && req.body, existing];
+  const ids = {};
+  for (const field of GOVERNANCE_ID_FIELDS) {
+    let value = null;
+    for (const source of sources) {
+      if (source && source[field] !== undefined && source[field] !== null && source[field] !== '') {
+        value = String(source[field]);
+        break;
+      }
+    }
+    ids[field] = value;
+  }
+  return ids;
+}
+
+/**
+ * Attaches governance identifiers to the request context (idempotent) so downstream
+ * handlers and telemetry can always reference policy/approval/dispute/audit context.
+ *
+ * @param {import('express').Request} req
+ * @returns {{ policyId: string|null, approvalId: string|null, disputeId: string|null, auditId: string|null }}
+ */
+export function attachGovernanceContext(req) {
+  const ids = extractGovernanceIds(req);
+  req.governanceContext = { ...(req.governanceContext || {}), ...ids };
+  return req.governanceContext;
+}
+
+/**
+ * Emits structured failure telemetry for validation or dependency failures.
+ * Telemetry emission must never throw or mask the original failure.
+ *
+ * @param {import('express').Request} req
+ * @param {object} payload
+ */
+export function emitValidationFailureTelemetry(req, payload) {
+  try {
+    const logger = req && req.app && req.app.locals && req.app.locals.logger;
+    const record = {
+      event: 'trustchain.validation.failure',
+      timestamp: new Date().toISOString(),
+      method: req && req.method,
+      path: req && (req.originalUrl || req.url),
+      ...payload,
+    };
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(record);
+    } else if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn(JSON.stringify(record));
+    }
+  } catch {
+    // Telemetry must never break the request path.
+  }
+}
+
+/**
  * Runs express-validator chains and, on failure, responds with HTTP 400 and a stable JSON body.
  *
  * Response shape:
  * `{ error: 'Validation failed', details: [{ field, message, location }] }`
+ *
+ * Governance behavior:
+ * - Policy, approval, dispute, and audit identifiers are attached to `req.governanceContext`
+ *   before validation runs and preserved on both success and failure paths.
+ * - Validation failures emit structured telemetry carrying those identifiers.
+ * - Dependency failures (e.g. a validator chain throwing) are surfaced as an explicit
+ *   governance error response (HTTP 503) using the same `{ error, details }` convention,
+ *   with telemetry emitted and no silent data loss.
  *
  * @param {import('express-validator').ValidationChain[]} chains
  * @returns {import('express').RequestHandler}
  */
 export function validate(chains) {
   return async (req, res, next) => {
-    await Promise.all(chains.map((c) => c.run(req)));
+    const governanceContext = attachGovernanceContext(req);
+
+    try {
+      await Promise.all(chains.map((c) => c.run(req)));
+    } catch (err) {
+      emitValidationFailureTelemetry(req, {
+        reason: 'dependency_failure',
+        error: err && err.message ? err.message : String(err),
+        governanceContext,
+      });
+      return res.status(503).json({
+        error: 'Validation dependency unavailable',
+        details: [
+          {
+            field: 'dependency',
+            message: 'Request validation could not be completed; retry after the dependency recovers',
+            location: 'middleware',
+          },
+        ],
+        governanceContext,
+      });
+    }
+
     const result = validationResult(req);
     if (result.isEmpty()) {
       return next();
@@ -24,6 +130,11 @@ export function validate(chains) {
       message: e.msg,
       location: e.location,
     }));
+    emitValidationFailureTelemetry(req, {
+      reason: 'invalid_input',
+      details,
+      governanceContext,
+    });
     return res.status(400).json({
       error: 'Validation failed',
       details,
@@ -137,4 +248,70 @@ export const webhookSubscribeRules = [
     .isArray({ min: 1, max: 20 })
     .withMessage('eventTypes must be a non-empty array with at most 20 entries'),
   body('eventTypes.*').isString().withMessage('each eventType must be a string'),
+];
+
+// ── Trustchain governance / policy-approval schemas ───────────────────────────
+
+const GOVERNANCE_ID_MAX_LENGTH = 128;
+
+/**
+ * Shared rule for governance identifiers (policyId, approvalId, disputeId, auditId).
+ * Identifiers are optional at the boundary but, when present, must be non-empty
+ * strings of bounded length so they can be safely carried into audit records.
+ *
+ * @param {'body'|'query'|'param'} location
+ * @param {string} field
+ */
+function governanceIdRule(location, field) {
+  const chain = location === 'query' ? query(field) : location === 'param' ? param(field) : body(field);
+  return chain
+    .optional({ values: 'falsy' })
+    .isString()
+    .withMessage(`${field} must be a string`)
+    .trim()
+    .isLength({ min: 1, max: GOVERNANCE_ID_MAX_LENGTH })
+    .withMessage(`${field} must be between 1 and ${GOVERNANCE_ID_MAX_LENGTH} characters`);
+}
+
+/**
+ * POST /api/governance/policy-approvals — request body
+ *
+ * | Field       | Required | Type   | Rules                                   |
+ * |-------------|----------|--------|-----------------------------------------|
+ * | policyId    | yes      | string | 1–128 chars                             |
+ * | approvalId  | no       | string | 1–128 chars                             |
+ * | disputeId   | no       | string | 1–128 chars                             |
+ * | auditId     | no       | string | 1–128 chars                             |
+ * | decision    | yes      | string | one of approve | reject | escalate     |
+ * | rationale   | no       | string | max 1000 chars                          |
+ *
+ * Governance identifiers are attached to `req.governanceContext` by `validate`.
+ */
+export const policyApprovalRules = [
+  governanceIdRule('body', 'policyId').notEmpty().withMessage('policyId is required'),
+  governanceIdRule('body', 'approvalId'),
+  governanceIdRule('body', 'disputeId'),
+  governanceIdRule('body', 'auditId'),
+  body('decision')
+    .notEmpty()
+    .withMessage('decision is required')
+    .isIn(['approve', 'reject', 'escalate'])
+    .withMessage('decision must be one of: approve, reject, escalate'),
+  body('rationale')
+    .optional({ values: 'falsy' })
+    .isString()
+    .withMessage('rationale must be a string')
+    .isLength({ max: 1000 })
+    .withMessage('rationale must not exceed 1000 characters'),
+];
+
+/**
+ * GET /api/governance/policy-approvals/:approvalId — route parameter
+ *
+ * | Field      | Required | Type   | Rules       |
+ * |------------|----------|--------|-------------|
+ * | approvalId | yes      | string | 1–128 chars |
+ */
+export const policyApprovalParamRules = [
+  governanceIdRule('param', 'approvalId').notEmpty().withMessage('approvalId is required'),
 ];
