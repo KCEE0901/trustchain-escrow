@@ -52,8 +52,202 @@ const options = {
         url: '/api',
       },
     ],
+    components: {
+      schemas: {
+        GovernanceContext: {
+          type: 'object',
+          description:
+            'Trustchain governance context carried across policy, approval, ' +
+            'dispute, and audit boundaries.',
+          properties: {
+            policyId: {
+              type: 'string',
+              description: 'Identifier of the governance policy applied.',
+              example: 'policy_123',
+            },
+            approvalId: {
+              type: 'string',
+              description: 'Identifier of the approval decision.',
+              example: 'approval_456',
+            },
+            disputeId: {
+              type: 'string',
+              description: 'Identifier of the related dispute, if any.',
+              example: 'dispute_789',
+            },
+            auditId: {
+              type: 'string',
+              description: 'Identifier of the audit trail entry.',
+              example: 'audit_012',
+            },
+          },
+        },
+        GovernanceError: {
+          type: 'object',
+          description:
+            'Error response returned when a governance boundary rejects or ' +
+            'fails to process a request. Includes audit and telemetry metadata.',
+          properties: {
+            code: {
+              type: 'string',
+              description: 'Machine-readable governance error code.',
+              example: 'GOVERNANCE_FORBIDDEN',
+            },
+            message: {
+              type: 'string',
+              description: 'Human-readable error description.',
+              example: 'Approval is required before this action can proceed.',
+            },
+            auditId: {
+              type: 'string',
+              description: 'Audit trail identifier for this failure.',
+              example: 'audit_012',
+            },
+            policyId: {
+              type: 'string',
+              description: 'Governance policy identifier, when available.',
+              example: 'policy_123',
+            },
+            approvalId: {
+              type: 'string',
+              description: 'Approval identifier, when available.',
+              example: 'approval_456',
+            },
+            disputeId: {
+              type: 'string',
+              description: 'Dispute identifier, when available.',
+              example: 'dispute_789',
+            },
+            telemetry: {
+              type: 'object',
+              description: 'Failure telemetry metadata for operators.',
+              properties: {
+                requestId: { type: 'string' },
+                timestamp: { type: 'string', format: 'date-time' },
+                dependency: { type: 'string' },
+              },
+            },
+          },
+          required: ['code', 'message'],
+        },
+      },
+      parameters: {
+        PolicyId: {
+          name: 'policyId',
+          in: 'header',
+          required: false,
+          description: 'Governance policy identifier for the request boundary.',
+          schema: { type: 'string' },
+        },
+        ApprovalId: {
+          name: 'approvalId',
+          in: 'header',
+          required: false,
+          description: 'Approval identifier for the request boundary.',
+          schema: { type: 'string' },
+        },
+        DisputeId: {
+          name: 'disputeId',
+          in: 'header',
+          required: false,
+          description: 'Dispute identifier for the request boundary.',
+          schema: { type: 'string' },
+        },
+        AuditId: {
+          name: 'auditId',
+          in: 'header',
+          required: false,
+          description: 'Audit trail identifier for the request boundary.',
+          schema: { type: 'string' },
+        },
+      },
+      responses: {
+        GovernanceUnauthorized: {
+          description: 'Unauthorized: missing or invalid credentials.',
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/GovernanceError' },
+              example: {
+                code: 'GOVERNANCE_UNAUTHORIZED',
+                message: 'Authentication is required.',
+                auditId: 'audit_012',
+              },
+            },
+          },
+        },
+        GovernanceForbidden: {
+          description:
+            'Forbidden: caller is not authorized for this governance action.',
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/GovernanceError' },
+              example: {
+                code: 'GOVERNANCE_FORBIDDEN',
+                message: 'Approval is required before this action can proceed.',
+                policyId: 'policy_123',
+                approvalId: 'approval_456',
+                auditId: 'audit_012',
+              },
+            },
+          },
+        },
+        GovernanceConflict: {
+          description:
+            'Conflict: request conflicts with current governance state.',
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/GovernanceError' },
+              example: {
+                code: 'GOVERNANCE_CONFLICT',
+                message: 'A dispute is already open for this payment.',
+                disputeId: 'dispute_789',
+                auditId: 'audit_012',
+              },
+            },
+          },
+        },
+        GovernanceUnprocessableEntity: {
+          description:
+            'Unprocessable Entity: request validation failed at the governance boundary.',
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/GovernanceError' },
+              example: {
+                code: 'GOVERNANCE_VALIDATION_FAILED',
+                message: 'Invalid governance context supplied.',
+                auditId: 'audit_012',
+              },
+            },
+          },
+        },
+        GovernanceServiceUnavailable: {
+          description:
+            'Service Unavailable: a governance dependency failed. Operators ' +
+            'should inspect telemetry and retry after recovery.',
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/GovernanceError' },
+              example: {
+                code: 'GOVERNANCE_DEPENDENCY_UNAVAILABLE',
+                message: 'Governance dependency is temporarily unavailable.',
+                auditId: 'audit_012',
+                telemetry: {
+                  requestId: 'req_abc',
+                  timestamp: '2024-01-01T00:00:00.000Z',
+                  dependency: 'trustchain-policy-service',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
   },
-  apis: ['./backend/api/routes/*.js', './backend/api/controllers/*.js'],
+  apis: [
+    './backend/api/routes/*.js',
+    './backend/api/controllers/*.js',
+    './backend/api/docs/paths/*.js',
+  ],
 };
 
 const swaggerSpec = swaggerJsdoc(options);
