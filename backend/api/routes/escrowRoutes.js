@@ -8,6 +8,14 @@ import escrowController, {
 import { cacheResponse, invalidateOn, TTL } from '../middleware/cache.js';
 import authMiddleware from '../middleware/auth.js';
 
+/**
+ * Cache invalidation rules:
+ * - Reads are tagged `escrows` (lists) and `escrow:<id>` (detail/sub-resources).
+ * - Any mutation of an escrow must invalidate `escrow:<id>` and `escrows`.
+ * - Dispute/arbitration decisions (see disputeRoutes) invalidate both
+ *   `dispute:<id>` and `escrow:<id>` so arbitration outcomes are never stale.
+ * - Export jobs are not cached.
+ */
 const router = express.Router();
 router.use(authMiddleware);
 

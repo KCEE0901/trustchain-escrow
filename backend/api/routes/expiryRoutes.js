@@ -34,4 +34,20 @@ router.post('/run', expiryController.triggerRun);
  */
 router.get('/pending', expiryController.listPendingExpirations);
 
+/**
+ * Standard error envelope: { error: { code, message, path } }.
+ * Dependency/job failures are surfaced, never swallowed.
+ */
+// eslint-disable-next-line no-unused-vars
+router.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
+  res.status(status).json({
+    error: {
+      code: err.code || (status >= 500 ? 'EXPIRY_JOB_FAILED' : 'EXPIRY_REQUEST_INVALID'),
+      message: status >= 500 ? 'Expiry operation failed' : err.message,
+      path: req.originalUrl,
+    },
+  });
+});
+
 export default router;

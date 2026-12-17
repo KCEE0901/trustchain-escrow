@@ -1,8 +1,13 @@
 import express from 'express';
 import eventController from '../controllers/eventController.js';
 import { cacheResponse, TTL } from '../middleware/cache.js';
+import { idempotencyMiddleware } from '../../lib/idempotency.js';
 
 const router = express.Router();
+
+// Replays responses for retried mutations carrying an Idempotency-Key header
+// (POST/PATCH/PUT only; reads pass through untouched).
+router.use(idempotencyMiddleware);
 
 // Event data is append-only — short TTL is fine, no invalidation needed.
 
