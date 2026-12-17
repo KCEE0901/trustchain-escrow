@@ -7,6 +7,78 @@ import virusScanMiddleware from '../../middleware/virusScanner.js';
 const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE || String(10 * 1024 * 1024), 10);
 const MAX_FILES = parseInt(process.env.MAX_FILES || '5', 10);
 
+// Pagination bounds for upload metadata/listing paths.
+const DEFAULT_PAGE_SIZE = 20;
+const MAX_PAGE_SIZE = 100;
+const MAX_PAGE = 10000;
+
+/**
+ * Parse and validate pagination query parameters with hard upper bounds.
+ * Returns { page, pageSize } or { error } when input is invalid/oversized.
+ */
+export function parsePagination(query = {}) {
+  const rawPage = query.page;
+  const rawPageSize = query.pageSize ?? query.limit;
+
+  const page = rawPage === undefined ? 1 : Number(rawPage);
+  const pageSize = rawPageSize === undefined ? DEFAULT_PAGE_SIZE : Number(rawPageSize);
+
+  if (!Number.isInteger(page) || page < 1 || page > MAX_PAGE) {
+    return {
+      error: {
+        status: 400,
+        code: 'INVALID_PAGINATION',
+        message: `page must be an integer between 1 and ${MAX_PAGE}.`,
+      },
+    };
+  }
+
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+    return {
+      error: {
+        status: 400,
+        code: 'INVALID_PAGINATION',
+        message: `pageSize must be an integer between 1 and ${MAX_PAGE_SIZE}.`,
+      },
+    };
+  }
+
+  return { page, pageSize };
+}
+
+/**
+ * Express middleware enforcing pagination bounds on upload metadata/listing routes.
+ * Rejects invalid or oversized values with a clear error envelope.
+ */
+export function validatePagination(req, res, next) {
+  const result = parsePagination(req.query);
+  if (result.error) {
+    return res.status(result.error.status).json({
+      error: {
+        code: result.error.code,
+        message: result.error.message,
+        maxPage: MAX_PAGE,
+        maxPageSize: MAX_PAGE_SIZE,
+      },
+    });
+  }
+  req.pagination = result;
+  next();
+}
+
+/**
+ * Extract governance identifiers (policy, approval, dispute, audit) from the
+ * request so they remain available to downstream handlers at the upload boundary.
+ */
+function extractGovernanceContext(req) {
+  return {
+    policyId: req.body?.policyId ?? req.headers['x-policy-id'] ?? null,
+    approvalId: req.body?.approvalId ?? req.headers['x-approval-id'] ?? null,
+    disputeId: req.dispute?.id ?? req.params?.id ?? req.body?.disputeId ?? null,
+    auditId: req.body?.auditId ?? req.headers['x-audit-id'] ?? null,
+  };
+}
+
 const storage = multer.memoryStorage();
 
 const ALLOWED_MIME_TYPES = new Set([
@@ -80,7 +152,8 @@ export function handleUploadError(err, _req, res, next) {
 const ipfsUploadMiddleware = async (req, res, next) => {
   if (!req.files || req.files.length === 0) return next();
 
-  const disputeId = req.dispute?.id;
+  const governance = extractGovernanceContext(req);
+  const disputeId = governance.disputeId;
 
   try {
     const uploadResults = await Promise.all(
@@ -120,17 +193,25 @@ const ipfsUploadMiddleware = async (req, res, next) => {
           ipfsCid: ipfsResult.cid,
           thumbnailCid,
           metadata,
+          governance,
         };
       }),
     );
 
     req.ipfsUploadResults = uploadResults;
+    req.governanceContext = governance;
     next();
   } catch (error) {
-    console.error('IPFS upload error:', error);
-    res
-      .status(500)
-      .json({ error: 'IPFS upload failed', message: 'Unable to upload files to IPFS' });
+    console.error('IPFS upload error:', error, { governance });
+    // Do not silently drop uploaded data: surface the failure with governance
+    // identifiers so operators can reconcile and retry.
+    res.status(500).json({
+      error: {
+        code: 'IPFS_UPLOAD_FAILED',
+        message: 'Unable to upload files to IPFS',
+        governance,
+      },
+    });
   }
 };
 
@@ -162,14 +243,31 @@ const validateDisputeAccess = async (req, res, next) => {
         dispute.escrow.freelancerAddress === userAddress);
     const isAdmin = req.user?.role === 'admin' || req.user?.role === 'arbiter';
 
-    if (!isParticipant && !isAdmin) return res.status(403).json({ error: 'Access denied' });
+    if (!isParticipant && !isAdmin) {
+      const governance = extractGovernanceContext(req);
+      return res.status(403).json({
+        error: {
+          code: 'ACCESS_DENIED',
+          message: 'Access denied',
+          governance,
+        },
+      });
+    }
 
     req.dispute = dispute;
     req.userAddress = userAddress;
+    req.governanceContext = extractGovernanceContext(req);
     next();
   } catch (error) {
     console.error('Dispute access validation error:', error);
-    res.status(500).json({ error: 'Validation failed' });
+    const governance = extractGovernanceContext(req);
+    res.status(500).json({
+      error: {
+        code: 'VALIDATION_FAILED',
+        message: 'Validation failed',
+        governance,
+      },
+    });
   }
 };
 
@@ -180,6 +278,8 @@ export const uploadEvidence = [
   virusScanMiddleware,
   ipfsUploadMiddleware,
 ];
+
+export const uploadEvidenceList = [validatePagination];
 
 export const uploadSingleFile = upload.single('file');
 export const uploadMultipleFiles = upload.array('files', MAX_FILES);
