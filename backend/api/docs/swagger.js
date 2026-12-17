@@ -102,6 +102,39 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the response envelope cache invalidation rules for governance and
+// arbitration responses. These responses carry dispute, approval, policy, and
+// audit context and must never be served from a cache.
+swaggerSpec.info['x-governance-cache-policy'] = {
+  appliesTo: [
+    'governance',
+    'arbitration',
+    'dispute',
+    'approval',
+    'policy',
+    'audit',
+  ],
+  cacheControl: 'no-store',
+  headers: {
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    Pragma: 'no-cache',
+    Expires: '0',
+  },
+  invalidation: {
+    onDecision: 'Any arbitration decision, approval, or policy mutation invalidates cached governance responses.',
+    onRejection: 'Rejected decisions are never cached; the rejection reason and identifiers are returned to the caller.',
+    onDependencyFailure: 'Dependency or authorization failures are never cached and are surfaced with the existing error envelope conventions.',
+  },
+  identifierPropagation: {
+    fields: ['policyId', 'approvalId', 'disputeId', 'auditId'],
+    rule: 'Identifiers present on the request are echoed in the response envelope at every boundary so downstream audit trails remain correlated.',
+  },
+  operatorResponse: {
+    authorizationFailure: 'Return the standard error envelope with the authorization failure code; do not cache.',
+    dependencyFailure: 'Return the standard error envelope with the dependency failure code; do not cache and do not drop identifiers.',
+  },
+};
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app

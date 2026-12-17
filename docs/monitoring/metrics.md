@@ -36,6 +36,31 @@ All metrics exposed via prom-client at `/metrics`. Default labels: `{app="stella
 | `disputes_raised_total`      | Counter | Disputes      |
 | `milestones_completed_total` | Counter | Milestones    |
 
+## Governance Metrics
+
+| Metric                           | Type    | Labels                                                                 | Description                                                                                                                       |
+| -------------------------------- | ------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `mfa_governance_decisions_total` | Counter | `decision`, `reason`, `policy_id`, `approval_id`, `dispute_id`, `audit_id` | MFA authorization decisions at the governance boundary. `decision` is one of `allow`, `reject`, or `recover`; `reason` classifies the outcome (e.g. `verified`, `invalid_token`, `dependency_failure`, `recovered`). |
+
+### Outcome semantics
+
+- **`allow`** — MFA verification succeeded and the request proceeds; governance identifiers (`policy_id`, `approval_id`, `dispute_id`, `audit_id`) are propagated to downstream handlers.
+- **`reject`** — Authorization was denied (invalid/missing token, expired challenge, or policy denial). The request fails with the existing error convention and no governance context is dropped.
+- **`recover`** — A dependency failure (e.g. MFA provider or audit sink unavailable) was handled via the rollback governance path; the failure is recorded rather than silently swallowed and the operator response is surfaced.
+
+### Example PromQL
+
+```promql
+# Rejection rate by reason over the last 5 minutes
+sum(rate(mfa_governance_decisions_total{decision="reject"}[5m])) by (reason)
+
+# Recovery (dependency failure) events in the last hour
+increase(mfa_governance_decisions_total{decision="recover"}[1h])
+
+# Decisions per policy
+sum(rate(mfa_governance_decisions_total[5m])) by (policy_id)
+```
+
 ## Other
 
 - **Node.js**: Heap used, event loop lag (default prom-client)
