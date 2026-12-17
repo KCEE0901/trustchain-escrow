@@ -218,6 +218,15 @@ export const chaosInjectedTotal = new client.Counter({
   registers: [register],
 });
 
+// ── MFA Governance Metrics ────────────────────────────────────────────────────
+
+export const mfaGovernanceDecisionsTotal = new client.Counter({
+  name: 'mfa_governance_decisions_total',
+  help: 'Total MFA governance decisions (outcome: allowed | rejected | error)',
+  labelNames: ['outcome', 'reason', 'method'],
+  registers: [register],
+});
+
 // ── Error Metrics ─────────────────────────────────────────────────────────────
 
 export const errorsTotal = new client.Counter({
