@@ -4,6 +4,25 @@ import authMiddleware from '../middleware/auth.js';
 
 const router = express.Router();
 
+const errorEnvelope = (req, res, next) => {
+  const originalJson = res.json.bind(res);
+  res.json = (body) => {
+    if (res.statusCode >= 400 && body && !body.error?.code) {
+      return originalJson({
+        error: {
+          code: body.error || 'AUTH_REQUEST_FAILED',
+          message: body.message || body.error || 'Authentication request failed',
+          requestId: req.id || req.headers['x-request-id'] || null,
+        },
+      });
+    }
+    return originalJson(body);
+  };
+  next();
+};
+
+router.use(errorEnvelope);
+
 /** POST /api/auth/register — email/password user registration */
 router.post('/register', authController.register);
 
