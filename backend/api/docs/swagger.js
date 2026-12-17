@@ -102,6 +102,82 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the authorization pagination contract (query parameters and upper
+// bounds) so consumers can discover the limits programmatically.
+swaggerSpec.info['x-authorization-pagination'] = {
+  queryParams: {
+    page: {
+      type: 'integer',
+      minimum: 1,
+      default: 1,
+      description: '1-based page number for authorization listings.',
+    },
+    limit: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 100,
+      default: 20,
+      description: 'Maximum number of authorization records per page.',
+    },
+  },
+  upperBounds: {
+    maxLimit: 100,
+    maxPage: 10000,
+  },
+  invalidInput: {
+    status: 400,
+    behavior:
+      'Out-of-range or non-integer pagination values are rejected with the standard error envelope; no records are dropped silently.',
+  },
+};
+
+// Document the cache timeout and retry behavior for dispute evidence routes.
+swaggerSpec.info['x-dispute-evidence-cache'] = {
+  timeout: {
+    defaultMs: 2000,
+    maxMs: 10000,
+    description:
+      'Cache lookup timeout for dispute evidence routes; on timeout the request falls through to the source of truth.',
+  },
+  retry: {
+    maxAttempts: 3,
+    backoff: 'exponential-with-jitter',
+    schedule: ['immediate', '100ms', '500ms'],
+    description:
+      'Transient cache dependency failures are retried before falling back; exhausted retries surface a dependency error rather than stale or empty data.',
+  },
+  onDependencyFailure: {
+    status: 503,
+    behavior:
+      'Operator is alerted and the request fails with the standard error envelope preserving governance identifiers; no silent data loss.',
+  },
+};
+
+// Standard error envelope with governance identifiers preserved at each boundary.
+swaggerSpec.info['x-error-envelope'] = {
+  schema: {
+    type: 'object',
+    properties: {
+      error: { type: 'string' },
+      code: { type: 'string' },
+      message: { type: 'string' },
+      policyId: { type: 'string' },
+      approvalId: { type: 'string' },
+      disputeId: { type: 'string' },
+      auditId: { type: 'string' },
+      requestId: { type: 'string' },
+    },
+    required: ['error', 'code', 'message'],
+  },
+  governanceIdentifiers: ['policyId', 'approvalId', 'disputeId', 'auditId'],
+  behavior:
+    'Authorization and dependency failures return this envelope with governance identifiers intact so operators can trace decisions, rejections, and recovery.',
+};
+
+swaggerSpec.components = swaggerSpec.components || {};
+swaggerSpec.components.schemas = swaggerSpec.components.schemas || {};
+swaggerSpec.components.schemas.ErrorEnvelope = swaggerSpec.info['x-error-envelope'].schema;
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app

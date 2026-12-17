@@ -43,6 +43,28 @@
  * Each must be a whole number of seconds in [1, MAX_TTL_SECONDS]; invalid
  * values (and invalid middleware options) throw at startup.
  *
+ * ## Timeout and retry contract
+ *
+ * Every cache backend operation (`get`, `setWithTags`, `invalidate*`) is
+ * wrapped in a bounded retry-with-timeout helper:
+ *
+ *   - Each attempt is bounded by `CACHE_OP_TIMEOUT_MS` (default 250 ms).
+ *   - Up to `CACHE_RETRY_ATTEMPTS` retries follow a failed/timed-out attempt
+ *     (default 2 retries, i.e. 3 attempts total), spaced by
+ *     `CACHE_RETRY_BACKOFF_MS` (default 25 ms) with linear backoff.
+ *
+ * Failure handling is explicit and never silently drops data:
+ *
+ *   - Reads: on timeout or exhausted retries the request falls through to the
+ *     handler with `X-Cache: BYPASS` and a structured warning is logged with
+ *     the governance identifiers (`policyId`, `approvalId`, `disputeId`,
+ *     `auditId`) carried on the request.
+ *   - Writes: on timeout or exhausted retries the failure is logged (with the
+ *     same governance identifiers) and the response is marked with
+ *     `X-Cache-Write: FAILED` so callers can detect the lost cache write.
+ *   - Invalidation: on timeout or exhausted retries the failure is logged and
+ *     the request continues; the mutation itself is never blocked.
+ *
  * @module middleware/cache
  */
 
@@ -56,15 +78,95 @@ const log = createModuleLogger('middleware.cache');
 /** Returned in place of a cache read when the cache backend is unavailable. */
 const BYPASS = Symbol('cache.bypass');
 
+/** Per-attempt timeout for a cache backend operation (milliseconds). */
+export const CACHE_OP_TIMEOUT_MS = 250;
+
+/** Number of retries after a failed or timed-out cache operation attempt. */
+export const CACHE_RETRY_ATTEMPTS = 2;
+
+/** Base backoff between cache operation retries (milliseconds, linear). */
+export const CACHE_RETRY_BACKOFF_MS = 25;
+
+/** Governance identifiers preserved across cache boundaries for audit trails. */
+const GOVERNANCE_IDS = ['policyId', 'approvalId', 'disputeId', 'auditId'];
+
+/**
+ * Extracts governance identifiers from the request without leaking tenant data.
+ *
+ * @param {import('express').Request} [req]
+ * @returns {Record<string, string|undefined>}
+ */
+function governanceContext(req) {
+  const ctx = {};
+  if (!req) return ctx;
+  for (const id of GOVERNANCE_IDS) {
+    const value = req[id] ?? req.governance?.[id] ?? req.params?.[id];
+    if (value !== undefined && value !== null) ctx[id] = String(value);
+  }
+  return ctx;
+}
+
 /**
  * Logs a cache backend failure without keys, values, tenant data or error text
  * (driver errors can echo keys), so log lines stay deterministic.
  */
-function degraded(operation, fallback) {
+function degraded(operation, fallback, req) {
   return () => {
-    log.warn({ message: 'cache_backend_unavailable', operation });
+    log.warn({
+      message: 'cache_backend_unavailable',
+      operation,
+      ...governanceContext(req),
+    });
     return fallback;
   };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Runs a cache backend operation with a per-attempt timeout and bounded retries.
+ *
+ * @template T
+ * @param {string} operation
+ * @param {() => Promise<T>} fn
+ * @param {import('express').Request} [req]
+ * @returns {Promise<{ ok: true, value: T } | { ok: false, reason: 'timeout'|'error' }>}
+ */
+async function runCacheOp(operation, fn, req) {
+  let lastReason = 'error';
+  for (let attempt = 0; attempt <= CACHE_RETRY_ATTEMPTS; attempt += 1) {
+    let timer;
+    try {
+      const value = await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error('cache_operation_timeout');
+            err.code = 'CACHE_OP_TIMEOUT';
+            reject(err);
+          }, CACHE_OP_TIMEOUT_MS);
+        }),
+      ]);
+      return { ok: true, value };
+    } catch (err) {
+      lastReason = err?.code === 'CACHE_OP_TIMEOUT' ? 'timeout' : 'error';
+      if (attempt < CACHE_RETRY_ATTEMPTS) {
+        await sleep(CACHE_RETRY_BACKOFF_MS * (attempt + 1));
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  log.warn({
+    message: 'cache_operation_failed',
+    operation,
+    reason: lastReason,
+    attempts: CACHE_RETRY_ATTEMPTS + 1,
+    ...governanceContext(req),
+  });
+  return { ok: false, reason: lastReason };
 }
 
 // ── Configuration validation ──────────────────────────────────────────────────
@@ -213,15 +315,22 @@ export function cacheResponse(options = {}) {
     const key = keyFn(req);
 
     // ── Cache hit ─────────────────────────────────────────────────────────────
-    const cached = await gracefullyDegrade(() => cache.get(key), degraded('get', BYPASS));
+    const read = await runCacheOp('get', () => cache.get(key), req);
 
     // ── Backend unavailable: pass straight through to the handler ─────────────
     // Nothing is served from or written to the cache, so a failed read can
     // never fall back to another tenant's entry.
-    if (cached === BYPASS) {
+    if (!read.ok) {
+      log.warn({
+        message: 'cache_backend_unavailable',
+        operation: 'get',
+        reason: read.reason,
+        ...governanceContext(req),
+      });
       res.setHeader('X-Cache', 'BYPASS');
       return next();
     }
+    const cached = read.value;
     if (cached !== null) return sendHit(res, key, cached);
 
     // ── Concurrent miss for the same tenant-scoped key ────────────────────────
@@ -259,10 +368,20 @@ export function cacheResponse(options = {}) {
           const resolvedTags = (typeof tags === 'function' ? tags(req) : tags).map((t) =>
             tenantTag(t, req),
           );
-          await gracefullyDegrade(
+          const write = await runCacheOp(
+            'setWithTags',
             () => cache.setWithTags(key, body, ttl, resolvedTags),
-            degraded('set'),
+            req,
           );
+          if (!write.ok) {
+            log.warn({
+              message: 'cache_backend_unavailable',
+              operation: 'setWithTags',
+              reason: write.reason,
+              ...governanceContext(req),
+            });
+            res.setHeader('X-Cache-Write', 'FAILED');
+          }
         }
         settle(ok ? body : undefined);
       }
@@ -312,16 +431,21 @@ export function invalidateOn(options = {}) {
     const resolvedKeys = unique(typeof keys === 'function' ? keys(req) : keys);
     const resolvedPrefixes = unique(typeof prefixes === 'function' ? prefixes(req) : prefixes);
 
-    await Promise.all([
-      resolvedTags.length ? cache.invalidateTags(resolvedTags) : Promise.resolve(),
-      ...resolvedKeys.map((k) => cache.invalidate(k)),
-      ...resolvedPrefixes.map((p) => cache.invalidatePrefix(p)),
+    const results = await Promise.all([
+      resolvedTags.length
+        ? runCacheOp('invalidateTags', () => cache.invalidateTags(resolvedTags), req)
+        : Promise.resolve({ ok: true }),
+      ...resolvedKeys.map((k) => runCacheOp('invalidate', () => cache.invalidate(k), req)),
+      ...resolvedPrefixes.map((p) =>
+        runCacheOp('invalidatePrefix', () => cache.invalidatePrefix(p), req),
+      ),
     ]);
+    return results.every((r) => r.ok);
   };
 
   if (when === 'before') {
     return async (req, _res, next) => {
-      await gracefullyDegrade(() => doInvalidate(req), degraded('invalidate'));
+      await gracefullyDegrade(() => doInvalidate(req), degraded('invalidate', undefined, req));
       next();
     };
   }
@@ -332,7 +456,7 @@ export function invalidateOn(options = {}) {
     res.on('finish', () => {
       if (!invalidated && res.statusCode >= 200 && res.statusCode < 300) {
         invalidated = true;
-        gracefullyDegrade(() => doInvalidate(req), degraded('invalidate'));
+        gracefullyDegrade(() => doInvalidate(req), degraded('invalidate', undefined, req));
       }
     });
     next();

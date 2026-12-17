@@ -87,12 +87,35 @@
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
- *             example:
- *               error: "Invalid credentials"
+ *             examples:
+ *               invalidCredentials:
+ *                 value: { error: "Invalid credentials" }
+ *               governanceRejected:
+ *                 summary: Standard error envelope with governance identifiers
+ *                 value:
+ *                   error: "Invalid credentials"
+ *                   code: "AUTH_INVALID_CREDENTIALS"
+ *                   policyId: "policy-123"
+ *                   approvalId: "approval-456"
+ *                   disputeId: "dispute-789"
+ *                   auditId: "audit-012"
  *       429:
  *         $ref: '#/components/responses/TooManyRequests'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Authentication dependency unavailable (standard error envelope)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Authentication dependency unavailable"
+ *               code: "AUTH_DEPENDENCY_UNAVAILABLE"
+ *               policyId: "policy-123"
+ *               approvalId: "approval-456"
+ *               disputeId: "dispute-789"
+ *               auditId: "audit-012"
  *
  * /api/auth/refresh:
  *   post:
@@ -125,8 +148,33 @@
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *             examples:
+ *               invalidRefreshToken:
+ *                 value: { error: "Invalid refresh token" }
+ *               governanceRejected:
+ *                 summary: Standard error envelope with governance identifiers
+ *                 value:
+ *                   error: "Invalid refresh token"
+ *                   code: "AUTH_INVALID_REFRESH_TOKEN"
+ *                   policyId: "policy-123"
+ *                   approvalId: "approval-456"
+ *                   disputeId: "dispute-789"
+ *                   auditId: "audit-012"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Authentication dependency unavailable (standard error envelope)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Authentication dependency unavailable"
+ *               code: "AUTH_DEPENDENCY_UNAVAILABLE"
+ *               policyId: "policy-123"
+ *               approvalId: "approval-456"
+ *               disputeId: "dispute-789"
+ *               auditId: "audit-012"
  *
  * /api/auth/logout:
  *   post:
@@ -163,4 +211,46 @@
  *               $ref: '#/components/schemas/Error'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Authentication dependency unavailable (standard error envelope)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Authentication dependency unavailable"
+ *               code: "AUTH_DEPENDENCY_UNAVAILABLE"
+ *               policyId: "policy-123"
+ *               approvalId: "approval-456"
+ *               disputeId: "dispute-789"
+ *               auditId: "audit-012"
+ *
+ * components:
+ *   schemas:
+ *     Error:
+ *       type: object
+ *       description: >-
+ *         Standard error envelope returned by authentication middleware. Governance
+ *         identifiers (policyId, approvalId, disputeId, auditId) are echoed when
+ *         available so operators can trace rejection and recovery decisions.
+ *       required: [error]
+ *       properties:
+ *         error:
+ *           type: string
+ *           description: Human-readable error message
+ *         code:
+ *           type: string
+ *           description: Machine-readable error code (e.g. AUTH_DEPENDENCY_UNAVAILABLE)
+ *         policyId:
+ *           type: string
+ *           description: Governance policy identifier, when applicable
+ *         approvalId:
+ *           type: string
+ *           description: Governance approval identifier, when applicable
+ *         disputeId:
+ *           type: string
+ *           description: Governance dispute identifier, when applicable
+ *         auditId:
+ *           type: string
+ *           description: Audit trail identifier, when applicable
  */
