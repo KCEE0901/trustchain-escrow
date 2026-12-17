@@ -138,7 +138,58 @@
  *           example: "42"
  *         metadata:
  *           type: object
+ *           description: >
+ *             Free-form audit metadata. Compliance audit entries include the
+ *             Trustchain governance identifiers (policyId, approvalId,
+ *             disputeId, auditId) when present at the boundary so the
+ *             decision, rejection, and recovery trail can be correlated.
+ *           properties:
+ *             policyId:
+ *               type: string
+ *               description: Governance policy identifier in effect for the action
+ *               example: "policy-escrow-001"
+ *             approvalId:
+ *               type: string
+ *               description: Approval record identifier for the governed action
+ *               example: "approval-1234"
+ *             disputeId:
+ *               type: string
+ *               description: Dispute identifier associated with the action
+ *               example: "dispute-42"
+ *             auditId:
+ *               type: string
+ *               description: Audit trail identifier correlating related entries
+ *               example: "audit-9f8e7d"
  *         createdAt:
  *           type: string
  *           format: date-time
+ *     ErrorEnvelope:
+ *       type: object
+ *       description: >
+ *         Standard error envelope returned on authorization or dependency
+ *         failures. Governance identifiers (policyId, approvalId, disputeId,
+ *         auditId) are echoed when available so operators can trace the
+ *         rejection or recovery path.
+ *       properties:
+ *         error:
+ *           type: object
+ *           properties:
+ *             code:
+ *               type: string
+ *               example: "AUTHORIZATION_FAILED"
+ *             message:
+ *               type: string
+ *               example: "Admin authorization required for audit access"
+ *             policyId:
+ *               type: string
+ *               nullable: true
+ *             approvalId:
+ *               type: string
+ *               nullable: true
+ *             disputeId:
+ *               type: string
+ *               nullable: true
+ *             auditId:
+ *               type: string
+ *               nullable: true
  */

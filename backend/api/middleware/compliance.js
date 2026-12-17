@@ -27,6 +27,7 @@
  */
 
 import Redis from 'ioredis';
+import { auditLogger } from '../services/auditLogger.js';
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -192,12 +193,43 @@ async function scanAddress(address) {
   return result;
 }
 
+// ── Governance context helpers ────────────────────────────────────────────────
+
+/**
+ * Extract governance identifiers from the request so they remain available at
+ * every boundary (screening, rejection, dependency failure, audit trail).
+ */
+function governanceContext(req) {
+  const body = req.body ?? {};
+  return {
+    policyId: body.policyId ?? req.headers['x-policy-id'] ?? null,
+    approvalId: body.approvalId ?? req.headers['x-approval-id'] ?? null,
+    disputeId: body.disputeId ?? req.headers['x-dispute-id'] ?? null,
+    auditId: body.auditId ?? req.headers['x-audit-id'] ?? req.id ?? null,
+  };
+}
+
+/**
+ * Standard error envelope used across the API. Preserves the legacy top-level
+ * `error`/`code` fields (and any extra payload such as `flagged`) while also
+ * exposing them under `error.details` for clients that read the envelope.
+ */
+function errorEnvelope(message, code, extra = {}) {
+  return {
+    error: message,
+    code,
+    ...extra,
+    details: { code, ...extra },
+  };
+}
+
 // ── Audit logger ──────────────────────────────────────────────────────────────
 
-function logScan(req, result, blocked) {
+function logScan(req, result, blocked, gov = governanceContext(req)) {
   const entry = {
     timestamp: new Date().toISOString(),
     requestId: req.id || req.headers['x-request-id'] || 'unknown',
+    actor: req.user?.address ?? null,
     ip: req.ip,
     address: result.address,
     riskScore: result.riskScore,
@@ -208,6 +240,10 @@ function logScan(req, result, blocked) {
     blocked,
     path: req.path,
     method: req.method,
+    policyId: gov.policyId,
+    approvalId: gov.approvalId,
+    disputeId: gov.disputeId,
+    auditId: gov.auditId,
   };
 
   // Use structured logging if available (pino / winston), else console
@@ -215,6 +251,45 @@ function logScan(req, result, blocked) {
     req.log.info(entry, '[compliance] address scan');
   } else {
     console.info('[compliance]', JSON.stringify(entry));
+  }
+}
+
+/**
+ * Emit a structured governance audit record. Audit write failures are logged
+ * loudly and never silently swallowed.
+ */
+async function emitAudit(req, event, payload = {}) {
+  const gov = governanceContext(req);
+  const record = {
+    event,
+    timestamp: new Date().toISOString(),
+    requestId: req.id || req.headers['x-request-id'] || 'unknown',
+    actor: req.user?.address ?? null,
+    ip: req.ip,
+    path: req.path,
+    method: req.method,
+    ...gov,
+    ...payload,
+  };
+
+  try {
+    if (typeof auditLogger?.log === 'function') {
+      await auditLogger.log(record);
+    } else if (typeof auditLogger === 'function') {
+      await auditLogger(record);
+    } else if (req.log?.info) {
+      req.log.info(record, `[compliance] audit ${event}`);
+    } else {
+      console.info('[compliance][audit]', JSON.stringify(record));
+    }
+  } catch (err) {
+    // Never swallow audit failures — surface them on the request log and stderr.
+    const failure = { ...record, auditWriteFailed: true, auditError: err.message };
+    if (req.log?.error) {
+      req.log.error(failure, '[compliance] audit write failed');
+    } else {
+      console.error('[compliance] audit write failed:', JSON.stringify(failure));
+    }
   }
 }
 
@@ -228,6 +303,21 @@ function logScan(req, result, blocked) {
  *   router.post('/escrows', amlCheck, controller.create);
  */
 export async function amlCheck(req, res, next) {
+  const gov = governanceContext(req);
+
+  // ── Authorization assertion ────────────────────────────────────────────────
+  // Screening is a governance decision: it must be attributable to an
+  // authenticated actor. Fail closed with the standard error envelope.
+  const actor = req.user?.address;
+  if (!actor) {
+    await emitAudit(req, 'compliance.authorization_denied', {
+      reason: 'missing_authenticated_actor',
+    });
+    return res.status(401).json(
+      errorEnvelope('Authentication required for compliance screening.', 'AML_UNAUTHORIZED'),
+    );
+  }
+
   const { clientAddress, freelancerAddress } = req.body ?? {};
 
   const addresses = [clientAddress, freelancerAddress].filter(Boolean);
@@ -237,16 +327,39 @@ export async function amlCheck(req, res, next) {
     return next();
   }
 
+  // ── Governance context assertion ───────────────────────────────────────────
+  // Every screening decision must carry policy/approval/dispute/audit context.
+  if (!gov.policyId || !gov.auditId) {
+    await emitAudit(req, 'compliance.governance_context_missing', {
+      reason: 'missing_governance_context',
+      policyId: gov.policyId,
+      auditId: gov.auditId,
+    });
+    return res.status(403).json(
+      errorEnvelope(
+        'Governance context (policyId, auditId) is required for compliance screening.',
+        'AML_GOVERNANCE_CONTEXT_REQUIRED',
+      ),
+    );
+  }
+
   let results;
   try {
     results = await Promise.all(addresses.map(scanAddress));
   } catch (err) {
     // AML provider unavailable — fail closed (block the request)
     console.error('[compliance] AML provider error:', err.message);
-    return res.status(503).json({
-      error: 'Compliance check temporarily unavailable. Please try again shortly.',
+    await emitAudit(req, 'compliance.dependency_failure', {
       code: 'AML_SERVICE_UNAVAILABLE',
+      reason: err.message,
+      addresses,
     });
+    return res.status(503).json(
+      errorEnvelope(
+        'Compliance check temporarily unavailable. Please try again shortly.',
+        'AML_SERVICE_UNAVAILABLE',
+      ),
+    );
   }
 
   const blocked = results.filter((r) => r.sanctioned || r.riskScore >= RISK_THRESHOLD);
@@ -257,6 +370,7 @@ export async function amlCheck(req, res, next) {
       req,
       result,
       blocked.some((b) => b.address === result.address),
+      gov,
     );
   }
 
@@ -267,12 +381,28 @@ export async function amlCheck(req, res, next) {
       riskLevel: r.riskLevel,
     }));
 
-    return res.status(403).json({
-      error: 'One or more addresses failed compliance screening.',
+    await emitAudit(req, 'compliance.rejected', {
       code: 'AML_BLOCKED',
       flagged: flaggedAddresses,
     });
+
+    return res.status(403).json(
+      errorEnvelope(
+        'One or more addresses failed compliance screening.',
+        'AML_BLOCKED',
+        { flagged: flaggedAddresses },
+      ),
+    );
   }
+
+  await emitAudit(req, 'compliance.approved', {
+    addresses: results.map((r) => ({
+      address: r.address,
+      riskScore: r.riskScore,
+      riskLevel: r.riskLevel,
+      sanctioned: r.sanctioned,
+    })),
+  });
 
   // Attach scan results to request for downstream use (e.g. audit logging)
   req.amlResults = results;
@@ -288,4 +418,12 @@ export { scanAddress };
 // ── Integration tests ─────────────────────────────────────────────────────────
 // Run with: NODE_ENV=test npx jest backend/api/middleware/compliance.test.js
 
-export const _testExports = { getCached, setCached, riskLevel, scanViaMock };
+export const _testExports = {
+  getCached,
+  setCached,
+  riskLevel,
+  scanViaMock,
+  governanceContext,
+  errorEnvelope,
+  emitAudit,
+};
