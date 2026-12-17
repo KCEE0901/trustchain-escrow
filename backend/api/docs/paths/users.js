@@ -35,16 +35,75 @@
  *               recentEscrows: []
  *       400:
  *         description: Invalid Stellar address
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the rejected request
+ *             schema:
+ *               type: string
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *             example:
  *               error: "Invalid Stellar address"
+ *               policyId: "policy_123"
+ *               auditId: "audit_456"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         description: Forbidden - caller is not authorized to view this user profile
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Approval identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Forbidden"
+ *               policyId: "policy_123"
+ *               approvalId: "approval_789"
+ *               auditId: "audit_456"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Service unavailable - a required governance dependency failed
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Dispute identifier associated with the failed dependency
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the dependency failure
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Service unavailable"
+ *               policyId: "policy_123"
+ *               disputeId: "dispute_321"
+ *               auditId: "audit_456"
  *
  * /api/users/{address}/escrows:
  *   get:
@@ -78,14 +137,75 @@
  *               $ref: '#/components/schemas/PaginatedResponse'
  *       400:
  *         description: Invalid Stellar address
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the rejected request
+ *             schema:
+ *               type: string
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Invalid Stellar address"
+ *               policyId: "policy_123"
+ *               auditId: "audit_456"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         description: Forbidden - caller is not authorized to list this user's escrows
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Approval identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Forbidden"
+ *               policyId: "policy_123"
+ *               approvalId: "approval_789"
+ *               auditId: "audit_456"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Service unavailable - a required governance dependency failed
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Dispute identifier associated with the failed dependency
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the dependency failure
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Service unavailable"
+ *               policyId: "policy_123"
+ *               disputeId: "dispute_321"
+ *               auditId: "audit_456"
  *
  * /api/users/{address}/stats:
  *   get:
@@ -119,14 +239,75 @@
  *                   example: 24.5
  *       400:
  *         description: Invalid Stellar address
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the rejected request
+ *             schema:
+ *               type: string
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Invalid Stellar address"
+ *               policyId: "policy_123"
+ *               auditId: "audit_456"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         description: Forbidden - caller is not authorized to view this user's stats
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Approval identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Forbidden"
+ *               policyId: "policy_123"
+ *               approvalId: "approval_789"
+ *               auditId: "audit_456"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Service unavailable - a required governance dependency failed
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Dispute identifier associated with the failed dependency
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the dependency failure
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Service unavailable"
+ *               policyId: "policy_123"
+ *               disputeId: "dispute_321"
+ *               auditId: "audit_456"
  *
  * /api/users/{address}/export:
  *   get:
@@ -165,10 +346,77 @@
  *                       type: object
  *                     reputation:
  *                       $ref: '#/components/schemas/ReputationRecord'
+ *       400:
+ *         description: Invalid Stellar address
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the rejected request
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Invalid Stellar address"
+ *               policyId: "policy_123"
+ *               auditId: "audit_456"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         description: Forbidden - caller is not authorized to export this user's data
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Approval identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Forbidden"
+ *               policyId: "policy_123"
+ *               approvalId: "approval_789"
+ *               auditId: "audit_456"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Service unavailable - a required governance dependency failed
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Dispute identifier associated with the failed dependency
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the dependency failure
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Service unavailable"
+ *               policyId: "policy_123"
+ *               disputeId: "dispute_321"
+ *               auditId: "audit_456"
  *
  * /api/users/{address}/export/file:
  *   get:
@@ -185,10 +433,77 @@
  *           application/json:
  *             schema:
  *               type: object
+ *       400:
+ *         description: Invalid Stellar address
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the rejected request
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Invalid Stellar address"
+ *               policyId: "policy_123"
+ *               auditId: "audit_456"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         description: Forbidden - caller is not authorized to download this user's export file
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Approval identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Forbidden"
+ *               policyId: "policy_123"
+ *               approvalId: "approval_789"
+ *               auditId: "audit_456"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Service unavailable - a required governance dependency failed
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Dispute identifier associated with the failed dependency
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the dependency failure
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Service unavailable"
+ *               policyId: "policy_123"
+ *               disputeId: "dispute_321"
+ *               auditId: "audit_456"
  *
  * /api/users/{address}/import:
  *   post:
@@ -227,12 +542,73 @@
  *                   type: object
  *       400:
  *         description: Invalid import payload
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the rejected request
+ *             schema:
+ *               type: string
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Invalid import payload"
+ *               policyId: "policy_123"
+ *               auditId: "audit_456"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         description: Forbidden - caller is not authorized to import data for this user
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Approval identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the authorization decision
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Forbidden"
+ *               policyId: "policy_123"
+ *               approvalId: "approval_789"
+ *               auditId: "audit_456"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Service unavailable - a required governance dependency failed
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to the request
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Dispute identifier associated with the failed dependency
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit identifier for the dependency failure
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Service unavailable"
+ *               policyId: "policy_123"
+ *               disputeId: "dispute_321"
+ *               auditId: "audit_456"
  */

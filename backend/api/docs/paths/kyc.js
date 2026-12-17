@@ -97,6 +97,12 @@
  *   get:
  *     tags: [KYC]
  *     summary: Admin — list all KYC records
+ *     description: >
+ *       Paginated listing of KYC records. Pagination input is validated against
+ *       explicit upper bounds; invalid or out-of-range values are rejected with
+ *       a 400 error envelope. Governance context identifiers (policyId,
+ *       approvalId, disputeId, auditId) are echoed in response headers so each
+ *       boundary preserves the Trustchain governance trail.
  *     security:
  *       - AdminApiKey: []
  *     parameters:
@@ -106,19 +112,96 @@
  *         schema:
  *           type: string
  *           enum: [Pending, Init, Processing, Approved, Declined]
- *       - $ref: '#/components/parameters/Page'
- *       - $ref: '#/components/parameters/Limit'
+ *       - name: page
+ *         in: query
+ *         description: 1-based page number (default 1, minimum 1)
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           default: 1
+ *       - name: limit
+ *         in: query
+ *         description: Page size (default 20, minimum 1, maximum 100)
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 100
+ *           default: 20
+ *       - name: policyId
+ *         in: query
+ *         description: Governance policy identifier to scope the listing
+ *         schema:
+ *           type: string
+ *       - name: approvalId
+ *         in: query
+ *         description: Governance approval identifier to scope the listing
+ *         schema:
+ *           type: string
+ *       - name: disputeId
+ *         in: query
+ *         description: Governance dispute identifier to scope the listing
+ *         schema:
+ *           type: string
+ *       - name: auditId
+ *         in: query
+ *         description: Governance audit identifier to scope the listing
+ *         schema:
+ *           type: string
  *     responses:
  *       200:
  *         description: Paginated KYC records
+ *         headers:
+ *           X-Policy-Id:
+ *             description: Governance policy identifier applied to this response
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Governance approval identifier applied to this response
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Governance dispute identifier applied to this response
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Governance audit identifier applied to this response
+ *             schema:
+ *               type: string
  *         content:
  *           application/json:
  *             schema:
- *               $ref: '#/components/schemas/PaginatedResponse'
+ *               allOf:
+ *                 - $ref: '#/components/schemas/PaginatedResponse'
+ *                 - type: object
+ *                   properties:
+ *                     policyId:
+ *                       type: string
+ *                       description: Governance policy identifier
+ *                     approvalId:
+ *                       type: string
+ *                       description: Governance approval identifier
+ *                     disputeId:
+ *                       type: string
+ *                       description: Governance dispute identifier
+ *                     auditId:
+ *                       type: string
+ *                       description: Governance audit identifier
+ *       400:
+ *         description: Invalid or out-of-range pagination input (page < 1, limit < 1, limit > 100, or non-integer values)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       403:
  *         $ref: '#/components/responses/Forbidden'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: Governance or KYC dependency unavailable; request rejected without data loss
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */

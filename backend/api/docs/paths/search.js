@@ -186,11 +186,79 @@
  *   post:
  *     tags: [Search]
  *     summary: Rebuild the Elasticsearch index from the database (admin only)
+ *     description: |
+ *       Admin-only governance operation. Supports idempotent retries via the
+ *       `Idempotency-Key` header.
+ *
+ *       - Replaying the same key with the same payload returns the cached
+ *         response and sets `Idempotent-Replayed: true`.
+ *       - Reusing the same key with a different payload returns `422` with
+ *         error code `IDEMPOTENCY_KEY_CONFLICT`.
+ *       - Governance identifiers (`policyId`, `approvalId`, `disputeId`,
+ *         `auditId`) are echoed in response headers and the response body so
+ *         the decision can be traced across boundaries.
  *     security:
  *       - AdminApiKey: []
+ *     parameters:
+ *       - name: Idempotency-Key
+ *         in: header
+ *         required: false
+ *         description: |
+ *           Client-supplied idempotency key. Reusing a key with an identical
+ *           payload replays the cached response; reusing it with a different
+ *           payload returns 422 `IDEMPOTENCY_KEY_CONFLICT`.
+ *         schema:
+ *           type: string
+ *           maxLength: 255
+ *           example: "reindex-2024-12-01-0001"
+ *       - name: X-Policy-Id
+ *         in: header
+ *         required: false
+ *         description: Governance policy identifier governing this operation
+ *         schema:
+ *           type: string
+ *       - name: X-Approval-Id
+ *         in: header
+ *         required: false
+ *         description: Governance approval identifier authorizing this operation
+ *         schema:
+ *           type: string
+ *       - name: X-Dispute-Id
+ *         in: header
+ *         required: false
+ *         description: Dispute identifier, when the operation is part of a dispute flow
+ *         schema:
+ *           type: string
+ *       - name: X-Audit-Id
+ *         in: header
+ *         required: false
+ *         description: Audit correlation identifier for the governance decision
+ *         schema:
+ *           type: string
  *     responses:
  *       200:
  *         description: Reindex started or completed
+ *         headers:
+ *           Idempotent-Replayed:
+ *             description: Present and `true` when the response was served from the idempotency cache
+ *             schema:
+ *               type: boolean
+ *           X-Policy-Id:
+ *             description: Governance policy identifier
+ *             schema:
+ *               type: string
+ *           X-Approval-Id:
+ *             description: Governance approval identifier
+ *             schema:
+ *               type: string
+ *           X-Dispute-Id:
+ *             description: Dispute identifier
+ *             schema:
+ *               type: string
+ *           X-Audit-Id:
+ *             description: Audit correlation identifier
+ *             schema:
+ *               type: string
  *         content:
  *           application/json:
  *             schema:
@@ -201,10 +269,81 @@
  *                 indexed:
  *                   type: integer
  *                   description: Number of documents indexed
+ *                 policyId:
+ *                   type: string
+ *                   description: Governance policy identifier
+ *                 approvalId:
+ *                   type: string
+ *                   description: Governance approval identifier
+ *                 disputeId:
+ *                   type: string
+ *                   description: Dispute identifier
+ *                 auditId:
+ *                   type: string
+ *                   description: Audit correlation identifier
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       403:
  *         $ref: '#/components/responses/Forbidden'
+ *       422:
+ *         description: |
+ *           Idempotency key conflict — the same `Idempotency-Key` was reused
+ *           with a different request payload.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               allOf:
+ *                 - $ref: '#/components/schemas/Error'
+ *                 - type: object
+ *                   properties:
+ *                     code:
+ *                       type: string
+ *                       enum: [IDEMPOTENCY_KEY_CONFLICT]
+ *                     policyId:
+ *                       type: string
+ *                     approvalId:
+ *                       type: string
+ *                     disputeId:
+ *                       type: string
+ *                     auditId:
+ *                       type: string
+ *             example:
+ *               error: "Idempotency key conflict"
+ *               code: "IDEMPOTENCY_KEY_CONFLICT"
+ *               policyId: "policy-001"
+ *               approvalId: "approval-001"
+ *               disputeId: "dispute-001"
+ *               auditId: "audit-001"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: |
+ *           Dependency failure — the search index or governance dependency is
+ *           unavailable. The operation is not applied and no data is lost; the
+ *           request may be retried with the same `Idempotency-Key`.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               allOf:
+ *                 - $ref: '#/components/schemas/Error'
+ *                 - type: object
+ *                   properties:
+ *                     code:
+ *                       type: string
+ *                       enum: [DEPENDENCY_UNAVAILABLE]
+ *                     policyId:
+ *                       type: string
+ *                     approvalId:
+ *                       type: string
+ *                     disputeId:
+ *                       type: string
+ *                     auditId:
+ *                       type: string
+ *             example:
+ *               error: "Search index dependency unavailable"
+ *               code: "DEPENDENCY_UNAVAILABLE"
+ *               policyId: "policy-001"
+ *               approvalId: "approval-001"
+ *               disputeId: "dispute-001"
+ *               auditId: "audit-001"
  */
