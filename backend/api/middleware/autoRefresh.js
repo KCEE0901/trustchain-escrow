@@ -8,8 +8,85 @@
 import jwt from 'jsonwebtoken';
 import refreshTokenService from '../../services/refreshTokenService.js';
 import cookieUtils from '../../lib/cookieUtils.js';
+import { withRetry } from '../../lib/retryUtils.js';
+import { withTimeout } from '../../middleware/timeout.js';
 
 const REFRESH_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes before expiry
+
+// Explicit retry/timeout budget for the refresh dependency (dispute evidence path)
+const REFRESH_RETRY_OPTIONS = {
+  maxRetries: 2,
+  baseDelayMs: 100,
+  maxDelayMs: 1000,
+  backoffFactor: 2,
+};
+const REFRESH_TIMEOUT_MS = 5000;
+
+/**
+ * Extract Trustchain governance identifiers from the request so they are
+ * preserved across every retry attempt and into the refresh context.
+ * @param {object} req - Express request
+ * @returns {object} Governance context
+ */
+function extractGovernanceContext(req) {
+  const header = (name) => req.get(name) || undefined;
+  return {
+    policyId: req.body?.policyId || header('X-Policy-Id'),
+    approvalId: req.body?.approvalId || header('X-Approval-Id'),
+    disputeId: req.body?.disputeId || header('X-Dispute-Id'),
+    auditId: req.body?.auditId || header('X-Audit-Id'),
+  };
+}
+
+/**
+ * Determine whether a refresh failure is an authorization failure (403)
+ * versus a dependency failure (503).
+ * @param {Error} error
+ * @returns {boolean}
+ */
+function isAuthorizationFailure(error) {
+  const message = error?.message || '';
+  return (
+    error?.code === 'UNAUTHORIZED' ||
+    error?.statusCode === 403 ||
+    message.includes('blacklisted') ||
+    message.includes('revoked') ||
+    message.includes('Invalid') ||
+    message.includes('expired')
+  );
+}
+
+/**
+ * Execute the refresh dependency with explicit retry, backoff, and timeout
+ * budget while propagating governance identifiers on each attempt.
+ * @param {string} refreshToken
+ * @param {object} deviceInfo
+ * @param {object} req
+ * @param {object} governanceContext
+ * @returns {Promise<object>} New tokens
+ */
+async function rotateWithGovernance(refreshToken, deviceInfo, req, governanceContext) {
+  const attemptContext = {
+    ...deviceInfo,
+    governance: governanceContext,
+  };
+
+  return withRetry(
+    () =>
+      withTimeout(
+        () =>
+          refreshTokenService.rotateRefreshToken(
+            refreshToken,
+            attemptContext,
+            req.ip,
+            req.get('User-Agent'),
+          ),
+        REFRESH_TIMEOUT_MS,
+        'refreshTokenService.rotateRefreshToken',
+      ),
+    REFRESH_RETRY_OPTIONS,
+  );
+}
 
 /**
  * Middleware to auto-refresh access tokens
@@ -67,12 +144,13 @@ function autoRefreshMiddleware(options = {}) {
         type: 'auto_refresh',
         originalUserAgent: req.get('User-Agent'),
       };
+      const governanceContext = extractGovernanceContext(req);
 
-      const newTokens = await refreshTokenService.rotateRefreshToken(
+      const newTokens = await rotateWithGovernance(
         refreshToken,
         deviceInfo,
-        req.ip,
-        req.get('User-Agent'),
+        req,
+        governanceContext,
       );
 
       // Set new access token in response header
@@ -88,8 +166,33 @@ function autoRefreshMiddleware(options = {}) {
 
       console.log(`[AutoRefresh] Token refreshed for user ${decoded.userId}`);
     } catch (error) {
-      // Auto-refresh failed, but continue with original token
-      console.warn('[AutoRefresh] Failed to refresh token:', error.message);
+      const governanceContext = extractGovernanceContext(req);
+
+      // Authorization failure: reject the refresh attempt explicitly (403)
+      if (isAuthorizationFailure(error)) {
+        console.warn('[AutoRefresh] Unauthorized refresh attempt:', {
+          message: error.message,
+          ...governanceContext,
+        });
+        return res.status(403).json({
+          error: 'Refresh token rejected',
+          code: 'REFRESH_UNAUTHORIZED',
+          governance: governanceContext,
+        });
+      }
+
+      // Dependency failure (timeout or exhausted retries): surface 503 with
+      // structured error code rather than silently dropping governance context.
+      console.warn('[AutoRefresh] Refresh dependency failed:', {
+        message: error.message,
+        ...governanceContext,
+      });
+      return res.status(503).json({
+        error: 'Token refresh temporarily unavailable',
+        code: 'REFRESH_DEPENDENCY_UNAVAILABLE',
+        retryable: true,
+        governance: governanceContext,
+      });
     }
 
     next();
@@ -154,12 +257,13 @@ function createRefreshRoute() {
         type: 'explicit_refresh',
         userAgent: req.get('User-Agent'),
       };
+      const governanceContext = extractGovernanceContext(req);
 
-      const tokens = await refreshTokenService.rotateRefreshToken(
+      const tokens = await rotateWithGovernance(
         refreshToken,
         deviceInfo,
-        req.ip,
-        req.get('User-Agent'),
+        req,
+        governanceContext,
       );
 
       // Set new refresh token in cookie if requested
@@ -173,13 +277,24 @@ function createRefreshRoute() {
         expiresAt: tokens.expiresAt,
       });
     } catch (error) {
-      console.error('[RefreshRoute] Error:', error.message);
+      const governanceContext = extractGovernanceContext(req);
+      console.error('[RefreshRoute] Error:', error.message, governanceContext);
 
       if (error.message.includes('blacklisted')) {
         return res.status(403).json({ error: 'Token has been revoked' });
       }
       if (error.message.includes('Invalid') || error.message.includes('expired')) {
         return res.status(403).json({ error: 'Invalid refresh token' });
+      }
+
+      // Dependency timeout or exhausted retries: explicit 503 with structured code
+      if (error.code === 'TIMEOUT' || error.code === 'RETRY_EXHAUSTED' || error.retryable) {
+        return res.status(503).json({
+          error: 'Token refresh temporarily unavailable',
+          code: 'REFRESH_DEPENDENCY_UNAVAILABLE',
+          retryable: true,
+          governance: governanceContext,
+        });
       }
 
       res.status(500).json({ error: 'Internal server error' });
@@ -193,4 +308,9 @@ export default {
   needsRefresh,
   createRefreshRoute,
   REFRESH_THRESHOLD_MS,
+  REFRESH_RETRY_OPTIONS,
+  REFRESH_TIMEOUT_MS,
+  extractGovernanceContext,
+  isAuthorizationFailure,
+  rotateWithGovernance,
 };
