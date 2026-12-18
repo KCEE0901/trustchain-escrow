@@ -10,6 +10,22 @@
 
 import { createClient } from 'redis';
 
+/**
+ * Build the standard error envelope `{ error: { code, message } }` for a fault.
+ *
+ * @param {Error & { code?: string }} err
+ * @param {string} [fallbackCode='CHAOS_FAULT']
+ * @returns {{ error: { code: string, message: string } }}
+ */
+export function toErrorEnvelope(err, fallbackCode = 'CHAOS_FAULT') {
+  return {
+    error: {
+      code: typeof err?.code === 'string' ? err.code : fallbackCode,
+      message: err?.message ?? String(err),
+    },
+  };
+}
+
 // ── DB disconnect ─────────────────────────────────────────────────────────────
 
 /**
@@ -28,6 +44,7 @@ export function injectDbDisconnect(prisma, durationMs = 5_000) {
     code: 'P1001',
     meta: { chaos: true },
   });
+  err.envelope = toErrorEnvelope(err);
 
   prisma.$queryRaw = async () => {
     throw err;
@@ -149,6 +166,11 @@ export function injectRpcLag(rpcUrl, lagMs = 4_000, durationMs = 8_000) {
  * @returns {Promise<[any, any]>} [firstResult, secondResult]
  */
 export async function injectDuplicateTransaction(submitFn, ...args) {
-  const [first, second] = await Promise.allSettled([submitFn(...args), submitFn(...args)]);
+  const results = await Promise.allSettled([submitFn(...args), submitFn(...args)]);
+  // Rejected submissions carry the standard error envelope alongside the raw reason.
+  for (const result of results) {
+    if (result.status === 'rejected') result.envelope = toErrorEnvelope(result.reason);
+  }
+  const [first, second] = results;
   return [first, second];
 }

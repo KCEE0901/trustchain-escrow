@@ -10,6 +10,7 @@
  *   node backend/chaos/runner.js --scenario redis-timeout
  *   node backend/chaos/runner.js --scenario rpc-lag
  *   node backend/chaos/runner.js --scenario duplicate-transaction
+ *   node backend/chaos/runner.js --page 2 --limit 50   (report pagination; page ≤ 1000000, limit ≤ 100)
  *
  * Environment variables:
  *   CHAOS_TARGET_URL      — API base URL (default: http://localhost:4000)
@@ -39,6 +40,25 @@ const REPORT_DIR = process.env.CHAOS_REPORT_DIR ?? join(__dirname, 'reports');
 const args = process.argv.slice(2);
 const scenarioFlag = args.indexOf('--scenario');
 const targetScenario = scenarioFlag !== -1 ? args[scenarioFlag + 1] : null;
+
+// Report pagination — bounded so a report can never grow without limit.
+const MAX_PAGE = 1_000_000;
+const MAX_LIMIT = 100;
+
+function readBoundedIntFlag(flag, fallback, min, max) {
+  const idx = args.indexOf(flag);
+  if (idx === -1) return fallback;
+  const raw = args[idx + 1];
+  const value = /^\d+$/.test(raw ?? '') ? Number(raw) : NaN;
+  if (!Number.isInteger(value) || value < min || value > max) {
+    console.error(`[Chaos] ${flag} must be an integer between ${min} and ${max}`);
+    process.exit(1);
+  }
+  return value;
+}
+
+const page = readBoundedIntFlag('--page', 1, 1, MAX_PAGE);
+const limit = readBoundedIntFlag('--limit', MAX_LIMIT, 1, MAX_LIMIT);
 
 // ── Lazy-load Prisma (only if DB scenario is requested) ───────────────────────
 
@@ -109,8 +129,9 @@ async function run() {
     target: process.env.CHAOS_TARGET_URL || 'http://localhost:4000',
     passed: results.length,
     failed: errors.length,
-    results,
-    errors,
+    pagination: { page, limit, totalResults: results.length, totalErrors: errors.length },
+    results: results.slice((page - 1) * limit, page * limit),
+    errors: errors.slice((page - 1) * limit, page * limit),
   };
 
   const reportPath = join(REPORT_DIR, `chaos-${Date.now()}.json`);

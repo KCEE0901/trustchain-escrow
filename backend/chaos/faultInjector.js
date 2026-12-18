@@ -51,7 +51,11 @@ export function injectHttpError(res, statusCode, message, experimentId = 'manual
   if (!isChaosEnabled()) return false;
 
   chaosInjectedTotal.inc({ experiment_id: experimentId, fault_type: 'http-error' });
-  res.status(statusCode).json({ error: message, chaos: true });
+  // Standard error envelope: { error: { code, message } } (plus the chaos marker)
+  res.status(statusCode).json({
+    error: { code: 'CHAOS_INJECTED', message },
+    chaos: true,
+  });
   return true;
 }
 
