@@ -50,6 +50,28 @@ function assert(condition, message) {
   if (!condition) throw new Error(`Assertion failed: ${message}`);
 }
 
+/**
+ * Emit one structured JSON metrics line per scenario so rollback / recovery
+ * outcomes can be ingested by log aggregators and audited later.
+ *
+ * @param {string} scenario
+ * @param {object} fields
+ * @returns {object} the emitted metrics record
+ */
+function emitScenarioMetrics(scenario, fields = {}) {
+  const metrics = {
+    event: 'chaos.scenario.metrics',
+    scenario,
+    targetUrl: BASE_URL,
+    loadDurationSeconds: LOAD_DURATION,
+    connections: CONNECTIONS,
+    timestamp: new Date().toISOString(),
+    ...fields,
+  };
+  console.log(JSON.stringify(metrics));
+  return metrics;
+}
+
 // ── Scenario 1: DB Disconnect ─────────────────────────────────────────────────
 
 export async function scenarioDbDisconnect(prisma) {
@@ -83,6 +105,16 @@ export async function scenarioDbDisconnect(prisma) {
     non2xx: result.non2xx,
     latencyP99: result.latency?.p99,
     recovered: true,
+    metrics: emitScenarioMetrics('db-disconnect', {
+      requests: result.requests,
+      errors: result.errors,
+      non2xx: result.non2xx,
+      errorRate,
+      latencyP50: result.latency?.p50,
+      latencyP99: result.latency?.p99,
+      healthStatus: healthRes.status,
+      recovered: true,
+    }),
   };
 }
 
@@ -114,6 +146,15 @@ export async function scenarioRedisTimeout(redisClient) {
     non2xx: result.non2xx,
     successRate: successRate.toFixed(2),
     recovered: true,
+    metrics: emitScenarioMetrics('redis-timeout', {
+      requests: result.requests,
+      non2xx: result.non2xx,
+      successRate,
+      latencyP50: result.latency?.p50,
+      latencyP99: result.latency?.p99,
+      healthStatus: r1.status,
+      recovered: true,
+    }),
   };
 }
 
@@ -152,6 +193,14 @@ export async function scenarioRpcLag() {
     non2xx: result.non2xx,
     latencyP99: result.latency?.p99,
     recovered: true,
+    metrics: emitScenarioMetrics('rpc-lag', {
+      requests: result.requests,
+      non2xx: result.non2xx,
+      latencyP50: result.latency?.p50,
+      latencyP99: result.latency?.p99,
+      healthStatus: healthRes.status,
+      recovered: true,
+    }),
   };
 }
 
@@ -179,10 +228,19 @@ export async function scenarioDuplicateTransaction() {
   const healthRes = await fetch(`${BASE_URL}/health`);
   assert(healthRes.ok, `Health check failed after duplicate tx: ${healthRes.status}`);
 
+  const firstStatus = first.value?.status ?? first.reason?.message;
+  const secondStatus = second.value?.status ?? second.reason?.message;
+
   return {
     scenario: 'duplicate-transaction',
-    firstStatus: first.value?.status ?? first.reason?.message,
-    secondStatus: second.value?.status ?? second.reason?.message,
+    firstStatus,
+    secondStatus,
     recovered: true,
+    metrics: emitScenarioMetrics('duplicate-transaction', {
+      firstStatus,
+      secondStatus,
+      healthStatus: healthRes.status,
+      recovered: true,
+    }),
   };
 }
