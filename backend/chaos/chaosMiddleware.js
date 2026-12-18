@@ -27,6 +27,9 @@ import {
   injectHttpError,
   withProbability,
 } from './faultInjector.js';
+import { createModuleLogger } from '../config/logger.js';
+
+const log = createModuleLogger('chaos');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -60,6 +63,28 @@ function getActiveExperiment() {
   return experiment ?? null;
 }
 
+// ─── Authorization ────────────────────────────────────────────────────────────
+
+/**
+ * Chaos may run outside production freely; in production it additionally requires
+ * CHAOS_ALLOW_PRODUCTION=true.
+ */
+function isChaosAuthorized() {
+  return process.env.NODE_ENV !== 'production' || process.env.CHAOS_ALLOW_PRODUCTION === 'true';
+}
+
+let _refusalLogged = false;
+
+function warnChaosRefusedOnce() {
+  if (_refusalLogged) return;
+  _refusalLogged = true;
+  log.warn({
+    message: 'chaos_refused_in_production',
+    detail: 'CHAOS_ENABLED=true ignored in production; set CHAOS_ALLOW_PRODUCTION=true to allow',
+    experimentId: process.env.CHAOS_EXPERIMENT ?? null,
+  });
+}
+
 // ─── Route matcher ────────────────────────────────────────────────────────────
 
 /**
@@ -86,12 +111,29 @@ function routeMatches(routes, reqPath) {
 export async function chaosMiddleware(req, res, next) {
   if (!isChaosEnabled()) return next();
 
+  // Authorization assertion: fault injection is refused in production unless an
+  // operator has explicitly allowed it with CHAOS_ALLOW_PRODUCTION=true.
+  if (!isChaosAuthorized()) {
+    warnChaosRefusedOnce();
+    return next();
+  }
+
   const experiment = getActiveExperiment();
   if (!experiment) return next();
 
   if (!routeMatches(experiment.routes, req.path)) return next();
 
   const { type, config, id: experimentId } = experiment;
+
+  // Audit assertion: every request a fault is applied to leaves a structured record.
+  log.info({
+    message: 'chaos_fault_applied',
+    experimentId,
+    faultType: type,
+    method: req.method,
+    path: req.path,
+    requestId: req.requestId ?? req.correlationId ?? req.id ?? null,
+  });
 
   try {
     switch (type) {

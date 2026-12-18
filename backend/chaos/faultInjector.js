@@ -10,6 +10,29 @@
  *   timeout       — never resolves within a given window
  *   db-failure    — simulates a Prisma connection error
  *   stellar-error — simulates a Stellar RPC failure
+ *
+ * Cache invalidation rules (response cache, see api/middleware/cache.js)
+ *
+ *   This module never reads, writes or invalidates the response cache and never
+ *   calls cache.invalidateTag(s). Its effect on cached data follows from where
+ *   chaosMiddleware runs relative to the route-level `cacheResponse` middleware
+ *   (chaosMiddleware is not mounted by default; the rules below apply when it is
+ *   mounted globally, ahead of the routes):
+ *
+ *   - injectHttpError: the response is sent before the route's `cacheResponse`
+ *     runs, so the injected error is never stored. `cacheResponse` only stores 2xx
+ *     JSON responses, so injected 4xx/5xx responses are never cached either.
+ *   - injectLatency / withTimeout: only delay or abort the request; a cache hit is
+ *     delayed like any other response and nothing is stored or evicted.
+ *   - injectDatabaseError / injectStellarError: the handler fails, producing a
+ *     non-2xx response, which is not cached. Existing entries stay valid until their
+ *     own TTL expires; they are not evicted by a fault.
+ *   - A fault that still yields a 2xx response (for example a degraded but successful
+ *     handler) is cached normally and stays until its TTL expires (1s–86400s per route).
+ *
+ *   After an experiment that may have cached degraded 2xx responses, flush explicitly
+ *   with `DELETE /api/admin/cache` (MFA required; body `{ tag }` or `{ prefix }` to
+ *   scope it, or no body to invalidate all top-level tags).
  */
 
 import { chaosInjectedTotal } from '../lib/metrics.js';
