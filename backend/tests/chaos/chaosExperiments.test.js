@@ -287,7 +287,10 @@ describe('Experiment: partial-api-errors — probabilistic HTTP errors', () => {
 
     expect(injected).toBe(true);
     expect(res.status).toHaveBeenCalledWith(500);
-    expect(res.body).toMatchObject({ error: 'chaos error', chaos: true });
+    expect(res.body).toMatchObject({
+      error: { code: 'CHAOS_INJECTED', message: 'chaos error' },
+      chaos: true,
+    });
   });
 
   it('injectHttpError returns false and does not send when chaos disabled', () => {
