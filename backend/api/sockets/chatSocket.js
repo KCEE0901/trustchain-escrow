@@ -21,13 +21,88 @@ const log = createModuleLogger('chatSocket');
 
 const DISPUTE_NS_RE = /^\/dispute\/(\d+)$/;
 
+// ── Bounds (#935) ─────────────────────────────────────────────────────────────
+
+/** Dispute ids are 32-bit integers in the database. */
+const MAX_DISPUTE_ID = 2_147_483_647;
+/** Upper bound for each address list in an access-change notification. */
+const MAX_ACCESS_CHANGE_ADDRESSES = 100;
+/** Sockets are processed in pages of this size when notifying a room. */
+const SOCKET_PAGE_SIZE = 100;
+const MAX_MESSAGE_LENGTH = 4000;
+const MAX_TOKEN_LENGTH = 4096;
+
+/** Parse a dispute id from a namespace name; null when absent or out of range. */
+function parseDisputeId(nspName) {
+  const match = String(nspName).match(DISPUTE_NS_RE);
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) && id >= 1 && id <= MAX_DISPUTE_ID ? id : null;
+}
+
+/**
+ * Iterate sockets in pages of `SOCKET_PAGE_SIZE`, yielding to the event loop between
+ * pages so a very large room cannot block other work while it is notified.
+ */
+async function* pageOfSockets(sockets) {
+  for (let offset = 0; offset < sockets.length; offset += SOCKET_PAGE_SIZE) {
+    for (const sock of sockets.slice(offset, offset + SOCKET_PAGE_SIZE)) yield sock;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** Cap an address list at `MAX_ACCESS_CHANGE_ADDRESSES` unique string entries. */
+function boundAddresses(list) {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter((a) => typeof a === 'string' && a))].slice(
+    0,
+    MAX_ACCESS_CHANGE_ADDRESSES,
+  );
+}
+
+// ── Request validation (#936) ─────────────────────────────────────────────────
+
+/**
+ * Validate a `message:send` payload. Returns a failure reason, or null when valid.
+ * @param {unknown} data
+ */
+function validateMessagePayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return 'payload_not_object';
+  if (typeof data.content !== 'string') return 'content_not_string';
+  if (!data.content.trim()) return 'content_empty';
+  return null;
+}
+
+/** Failure telemetry for rejected or failed socket events. */
+function reportSocketFailure(event, socket, reason, extra = {}) {
+  log.warn({
+    msg: 'chat_socket_failure',
+    event,
+    reason,
+    socketId: socket?.id,
+    disputeId: socket?.data?.disputeId ?? null,
+    address: socket?.data?.address ?? null,
+    ...extra,
+  });
+}
+
 // ── JWT extraction ────────────────────────────────────────────────────────────
 
 function extractToken(socket) {
   // Prefer Authorization header, fall back to query param
   const auth = socket.handshake.headers?.authorization;
-  if (auth?.startsWith('Bearer ')) return auth.slice(7);
-  return socket.handshake.auth?.token ?? socket.handshake.query?.token ?? null;
+  const token =
+    auth?.startsWith('Bearer ')
+      ? auth.slice(7)
+      : (socket.handshake.auth?.token ?? socket.handshake.query?.token ?? null);
+  // Only a bounded string can be a token (the query may carry arrays or objects).
+  if (typeof token !== 'string' || token.length === 0 || token.length > MAX_TOKEN_LENGTH) {
+    if (token != null) {
+      reportSocketFailure('handshake', socket, 'token_malformed', { receivedType: typeof token });
+    }
+    return null;
+  }
+  return token;
 }
 
 function verifyJwt(token) {
@@ -140,7 +215,9 @@ function getOrCreateDisputeNamespace(io, disputeId) {
 
     // ── Incoming message ────────────────────────────────────────────────────
     socket.on('message:send', (data, ack) => {
-      if (!data || typeof data.content !== 'string' || !data.content.trim()) {
+      const invalid = validateMessagePayload(data);
+      if (invalid) {
+        reportSocketFailure('message:send', socket, invalid);
         if (typeof ack === 'function') ack({ error: 'Empty message' });
         return;
       }
@@ -148,7 +225,7 @@ function getOrCreateDisputeNamespace(io, disputeId) {
       const message = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         disputeId,
-        content: data.content.trim().slice(0, 4000), // cap at 4 KB
+        content: data.content.trim().slice(0, MAX_MESSAGE_LENGTH), // cap at 4 KB
         sender: socket.data.address,
         timestamp: new Date().toISOString(),
       };
@@ -201,13 +278,12 @@ export function attachChatSocket(io) {
   // Socket.IO supports regex-based dynamic namespaces
   io.of(DISPUTE_NS_RE).on('connection', async (socket) => {
     // Extract disputeId from the namespace name
-    const match = socket.nsp.name.match(DISPUTE_NS_RE);
-    if (!match) {
+    const disputeId = parseDisputeId(socket.nsp.name);
+    if (disputeId === null) {
+      reportSocketFailure('connection', socket, 'invalid_dispute_id', { nsp: socket.nsp.name });
       socket.disconnect(true);
       return;
     }
-
-    const disputeId = Number(match[1]);
 
     // Re-run auth inline (dynamic namespace middleware runs before this)
     // but we still need to set up the room and event handlers.
@@ -219,15 +295,21 @@ export function attachChatSocket(io) {
       timestamp: new Date().toISOString(),
     });
 
+    socket.on('error', (err) => {
+      reportSocketFailure('socket', socket, 'socket_error', { err: err?.message });
+    });
+
     socket.on('message:send', (data, ack) => {
-      if (!data || typeof data.content !== 'string' || !data.content.trim()) {
+      const invalid = validateMessagePayload(data);
+      if (invalid) {
+        reportSocketFailure('message:send', socket, invalid);
         if (typeof ack === 'function') ack({ error: 'Empty message' });
         return;
       }
       const message = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         disputeId,
-        content: data.content.trim().slice(0, 4000),
+        content: data.content.trim().slice(0, MAX_MESSAGE_LENGTH),
         sender: socket.data.address,
         timestamp: new Date().toISOString(),
       };
@@ -253,10 +335,11 @@ export function attachChatSocket(io) {
 
   // Apply auth middleware to the dynamic namespace pattern
   io.of(DISPUTE_NS_RE).use(async (socket, next) => {
-    const match = socket.nsp.name.match(DISPUTE_NS_RE);
-    if (!match) return next(new Error('Invalid namespace'));
-
-    const disputeId = Number(match[1]);
+    const disputeId = parseDisputeId(socket.nsp.name);
+    if (disputeId === null) {
+      reportSocketFailure('handshake', socket, 'invalid_dispute_id', { nsp: socket.nsp.name });
+      return next(new Error('Invalid namespace'));
+    }
 
     const token = extractToken(socket);
     if (!token) return next(new Error('Authentication required'));
@@ -304,7 +387,24 @@ export function attachChatSocket(io) {
  * @param {string[]} [changes.changed]  Wallet addresses whose role has changed
  * @param {object}  [changes.roles]     Map of address → new role label (optional)
  */
-async function broadcastAccessChange(io, disputeId, { added = [], removed = [], changed = [], roles = {} } = {}) {
+async function broadcastAccessChange(io, disputeId, changes = {}) {
+  const parsedId = Number(disputeId);
+  if (!Number.isSafeInteger(parsedId) || parsedId < 1 || parsedId > MAX_DISPUTE_ID) {
+    log.warn({ msg: 'chat_access_change_rejected', reason: 'invalid_dispute_id' });
+    return;
+  }
+  const { roles = {} } = changes;
+  const added = boundAddresses(changes.added);
+  const removed = boundAddresses(changes.removed);
+  const changed = boundAddresses(changes.changed);
+  if (
+    [changes.added, changes.removed, changes.changed].some(
+      (list) => Array.isArray(list) && list.length > MAX_ACCESS_CHANGE_ADDRESSES,
+    )
+  ) {
+    log.warn({ msg: 'chat_access_change_truncated', disputeId: parsedId, max: MAX_ACCESS_CHANGE_ADDRESSES });
+  }
+
   const nsp = `/dispute/${disputeId}`;
   const room = `dispute:${disputeId}`;
   const timestamp = new Date().toISOString();
@@ -319,7 +419,7 @@ async function broadcastAccessChange(io, disputeId, { added = [], removed = [], 
   if (removed.length > 0) {
     // Find connected sockets for each removed address and disconnect them
     const sockets = await namespace.in(room).fetchSockets();
-    for (const sock of sockets) {
+    for await (const sock of pageOfSockets(sockets)) {
       if (removed.includes(sock.data.address)) {
         sock.emit('access:revoked', {
           address: sock.data.address,
@@ -337,7 +437,7 @@ async function broadcastAccessChange(io, disputeId, { added = [], removed = [], 
   // ── Notify addresses whose role has changed ────────────────────────────
   if (changed.length > 0) {
     const sockets = await namespace.in(room).fetchSockets();
-    for (const sock of sockets) {
+    for await (const sock of pageOfSockets(sockets)) {
       if (changed.includes(sock.data.address)) {
         sock.emit('access:changed', {
           address: sock.data.address,
