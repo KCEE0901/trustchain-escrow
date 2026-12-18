@@ -11,19 +11,38 @@ import {
 
 const router = express.Router();
 
+const WEBHOOK_BODY_TIMEOUT_MS = parseInt(process.env.KYC_WEBHOOK_BODY_TIMEOUT_MS || '10000', 10);
+
+/**
+ * Reads the raw webhook body for signature verification.
+ * Retry/timeout contract: a stalled body read fails with 408 and a read error
+ * with 400; neither is acknowledged, so Sumsub retries delivery (no silent loss).
+ */
 const captureRawBody = (req, _res, next) => {
   let data = '';
+  let settled = false;
+  const finish = (err) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    next(err);
+  };
+  const timer = setTimeout(() => {
+    const error = new Error(`KYC webhook body read timed out after ${WEBHOOK_BODY_TIMEOUT_MS}ms`);
+    error.status = 408;
+    finish(error);
+  }, WEBHOOK_BODY_TIMEOUT_MS);
   req.on('data', (chunk) => (data += chunk));
   req.on('end', () => {
     req.rawBody = data;
-    next();
+    finish();
   });
   req.on('error', (err) => {
     const error = new Error(`Failed to read KYC webhook request body: ${err.message}`, {
       cause: err,
     });
     error.status = 400;
-    next(error);
+    finish(error);
   });
 };
 

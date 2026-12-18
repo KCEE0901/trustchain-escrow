@@ -4,6 +4,7 @@
  * GET /health        — all components; 200 ok | 200 degraded | 503 error
  * GET /health/live   — liveness probe; always 200 while the process responds
  * GET /health/ready  — readiness probe; 200 when critical deps are up, 503 otherwise
+ * GET /health/metrics — structured per-component check counters
  *
  * Components checked:
  *   db        — PostgreSQL via Prisma (critical)
@@ -24,6 +25,19 @@ const RPC_URL = process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.
 const STELLAR_TIMEOUT_MS = parseInt(process.env.HEALTH_STELLAR_TIMEOUT_MS || '5000', 10);
 
 const router = Router();
+
+/** Structured per-component check counters, keyed by component then status. */
+const metrics = { checks: 0, components: {} };
+
+function recordMetrics(components) {
+  metrics.checks += 1;
+  for (const [name, { status, latencyMs }] of Object.entries(components)) {
+    const m = (metrics.components[name] ||= { ok: 0, degraded: 0, error: 0, lastStatus: null });
+    m[status] = (m[status] || 0) + 1;
+    m.lastStatus = status;
+    if (latencyMs !== undefined) m.lastLatencyMs = latencyMs;
+  }
+}
 
 // ── Component checks ──────────────────────────────────────────────────────────
 
@@ -158,6 +172,7 @@ router.get('/', async (_req, res) => {
 
   const components = { db, cache: cacheResult, stellar, email, websocket };
   const status = aggregateStatus(components);
+  recordMetrics(components);
 
   res.status(status === 'error' ? 503 : 200).json({
     status,
@@ -207,12 +222,27 @@ router.get('/ready', async (_req, res) => {
   const [db, cacheResult] = await Promise.all([checkDatabase(), checkCache()]);
   const components = { db, cache: cacheResult };
   const status = aggregateStatus(components);
+  recordMetrics(components);
 
   res.status(status === 'error' ? 503 : 200).json({
     status,
     timestamp: new Date().toISOString(),
     components,
   });
+});
+
+/**
+ * @openapi
+ * /health/metrics:
+ *   get:
+ *     tags: [Health]
+ *     summary: Structured health check metrics
+ *     responses:
+ *       200:
+ *         description: Per-component ok/degraded/error counters and last status
+ */
+router.get('/metrics', (_req, res) => {
+  res.json({ timestamp: new Date().toISOString(), ...metrics });
 });
 
 export default router;
