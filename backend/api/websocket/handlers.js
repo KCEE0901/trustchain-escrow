@@ -13,6 +13,21 @@ const MAX_CONNECTIONS = parseInt(process.env.WS_MAX_CONNECTIONS || '100', 10);
 const REQUIRE_PARTY =
   String(process.env.WS_ESCROW_SUBSCRIBE_REQUIRE_PARTY || '').toLowerCase() === 'true';
 
+/**
+ * Retry and timeout behavior (explicit):
+ *  - Heartbeat: a ping is sent every WS_HEARTBEAT_INTERVAL_MS; a connection that has not
+ *    answered with a pong by the next tick is terminated (no further retries server-side).
+ *  - Capacity: at WS_MAX_CONNECTIONS new upgrades are refused (HTTP 503 / close code 1013);
+ *    clients should reconnect after WS_RETRY_AFTER_MS.
+ *  - Subscribe: the escrow-party check is bounded by WS_SUBSCRIBE_TIMEOUT_MS. A timeout or
+ *    failure is reported with `retryable: true` and `retryAfterMs`; the client may resend
+ *    the subscribe message (it is idempotent). A denial is final (`retryable: false`).
+ *  - Offline queue: at most 50 escrow events are held per user while disconnected (oldest
+ *    dropped first) and are flushed once, in order, on reconnect.
+ */
+const SUBSCRIBE_TIMEOUT_MS = parseInt(process.env.WS_SUBSCRIBE_TIMEOUT_MS || '5000', 10);
+const RETRY_AFTER_MS = parseInt(process.env.WS_RETRY_AFTER_MS || '5000', 10);
+
 const WS_OPEN = 1; // WebSocket.OPEN — numeric constant, safe in all environments
 
 const ESCROW_TOPIC_RE = /^escrow:(\d+)$/;
@@ -85,6 +100,19 @@ export async function assertEscrowSubscriptionAllowed(topic, address) {
   return escrow.clientAddress === a || escrow.freelancerAddress === a;
 }
 
+/** Reject with code `subscription_timeout` if `promise` does not settle within `ms`. */
+function withSubscribeTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Subscription check timed out after ${ms}ms`);
+      err.code = 'subscription_timeout';
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 function sendJson(ws, obj) {
   if (ws.readyState === WS_OPEN) {
     ws.send(JSON.stringify(obj));
@@ -109,7 +137,7 @@ class WebSocketPool {
   addConnection(ws, req, user = null) {
     if (this.connections.size >= MAX_CONNECTIONS) {
       log.warn({ message: 'ws_max_connections', max: MAX_CONNECTIONS });
-      ws.close(1013, 'Try again later. Max capacity reached.');
+      ws.close(1013, `Try again later. Max capacity reached. Retry after ${RETRY_AFTER_MS}ms.`);
       return null;
     }
 
@@ -167,16 +195,35 @@ class WebSocketPool {
       try {
         const conn = this.connections.get(connectionId);
         const address = conn?.user?.walletAddress;
-        const allowed = await assertEscrowSubscriptionAllowed(message.topic, address);
+        const allowed = await withSubscribeTimeout(
+          assertEscrowSubscriptionAllowed(message.topic, address),
+          SUBSCRIBE_TIMEOUT_MS,
+        );
         if (!allowed) {
-          sendJson(ws, { type: 'error', code: 'subscription_denied', topic: message.topic });
+          sendJson(ws, {
+            type: 'error',
+            code: 'subscription_denied',
+            topic: message.topic,
+            retryable: false,
+          });
           return;
         }
         this.subscribe(connectionId, message.topic);
         sendJson(ws, { type: 'subscribed', topic: message.topic });
       } catch (err) {
-        log.error({ message: 'ws_subscribe_failed', connectionId, err: err.message });
-        sendJson(ws, { type: 'error', code: 'subscription_failed', topic: message.topic });
+        const timedOut = err.code === 'subscription_timeout';
+        log.error({
+          message: timedOut ? 'ws_subscribe_timeout' : 'ws_subscribe_failed',
+          connectionId,
+          err: err.message,
+        });
+        sendJson(ws, {
+          type: 'error',
+          code: timedOut ? 'subscription_timeout' : 'subscription_failed',
+          topic: message.topic,
+          retryable: true,
+          retryAfterMs: RETRY_AFTER_MS,
+        });
       }
       return;
     }
@@ -348,7 +395,9 @@ export function createWebSocketServer(httpServer) {
     }
 
     if (pool.connections.size >= MAX_CONNECTIONS) {
-      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+      socket.write(
+        `HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${Math.ceil(RETRY_AFTER_MS / 1000)}\r\n\r\n`,
+      );
       socket.destroy();
       return;
     }
