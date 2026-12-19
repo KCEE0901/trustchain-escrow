@@ -86,6 +86,20 @@ async function readHealthWithRetry() {
   }
   throw healthError('service_error');
 }
+
+async function queueOperationWithRetry(operation) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await boundedRead(operation);
+    } catch (error) {
+      const transient = error?.retryable ||
+        ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN'].includes(error?.code);
+      if (!transient || attempt === 1) throw error;
+      queueHealthCounters.retries += 1;
+    }
+  }
+  throw healthError('service_error');
+}
 function recordHealthResult(req, start, outcome, kind) {
   const correlationHeader = req.headers['x-correlation-id'];
   const correlationId = typeof correlationHeader === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(correlationHeader)
@@ -214,7 +228,7 @@ router.get('/jobs/:id', async (req, res) => {
     const { queue = 'main' } = req.query;
 
     const targetQueue = queue === 'dead-letter' ? deadLetterQueue : stellarEventsQueue;
-    const job = await targetQueue.getJob(id);
+    const job = await queueOperationWithRetry(() => targetQueue.getJob(id));
 
     if (!job) {
       return res.status(404).json({ error: 'Job not found' });
@@ -263,7 +277,7 @@ router.post('/jobs/:id/retry', async (req, res) => {
     }
 
     // Clone the job to retry it
-    await job.retry();
+    await queueOperationWithRetry(() => job.retry());
 
     res.json({ message: 'Job queued for retry', jobId: id });
   } catch (error) {

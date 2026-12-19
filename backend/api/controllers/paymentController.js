@@ -2,6 +2,7 @@ import { getLogger, logControllerError } from '../../config/logger.js';
 import paymentService from '../../services/paymentService.js';
 import kycService from '../../services/kycService.js';
 import { getAuthenticatedWalletAddress } from '../middleware/authorization.js';
+import { parsePagination } from '../../lib/pagination.js';
 
 const STELLAR_ADDRESS_RE = /^G[A-Z2-7]{55}$/;
 
@@ -81,7 +82,8 @@ const listByAddress = async (req, res) => {
         .status(403)
         .json({ error: 'Forbidden: cannot access another wallet payment history.' });
     }
-    const payments = await paymentService.getByAddress(address);
+    const { limit, skip } = parsePagination(req.query);
+    const payments = await paymentService.getByAddress(address, { take: limit, skip });
     res.json(payments);
   } catch (err) {
     logControllerError('payment.listByAddress', err, req);
