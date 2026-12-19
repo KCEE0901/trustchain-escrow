@@ -3,6 +3,10 @@ import prisma from '../lib/prisma.js';
 import { connection } from '../queues/index.js';
 import { runWithCorrelation } from '../config/logger.js';
 
+const configuredTimeout = Number.parseInt(process.env.WEBHOOK_TIMEOUT_MS ?? '', 10);
+const WEBHOOK_TIMEOUT_MS =
+  Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 10000;
+
 export async function processWebhookJob(job) {
   const { url, payload, headers = {}, deliveryId } = job.data;
   const attempts = job.attemptsMade + 1;
@@ -15,6 +19,7 @@ export async function processWebhookJob(job) {
         ...headers,
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
     });
 
     if (!response.ok) {

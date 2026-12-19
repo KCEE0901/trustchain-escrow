@@ -10,8 +10,12 @@ const EVENT_TYPE_HEADER = 'X-Webhook-Event-Type';
 const SCHEMA_VERSION_HEADER = 'X-Webhook-Schema-Version';
 // Bump when the envelope or any event's `data` shape changes incompatibly.
 const WEBHOOK_SCHEMA_VERSION = '1';
-const DEFAULT_RETRY_ATTEMPTS = 5;
-const DEFAULT_BACKOFF_DELAY_MS = 5000;
+const positiveEnvInt = (name, fallback) => {
+  const value = Number.parseInt(process.env[name] ?? '', 10);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+const DEFAULT_RETRY_ATTEMPTS = positiveEnvInt('WEBHOOK_MAX_RETRY_ATTEMPTS', 5);
+const DEFAULT_BACKOFF_DELAY_MS = positiveEnvInt('WEBHOOK_BACKOFF_BASE_MS', 5000);
 
 function buildWebhookPayload(eventType, payload, deliveryId) {
   return {

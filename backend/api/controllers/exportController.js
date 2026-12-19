@@ -1,4 +1,5 @@
 import exportService from '../../services/exportService.js';
+import { logControllerError } from '../../config/logger.js';
 
 const LARGE_EXPORT_LIMIT_BYTES = 10 * 1024 * 1024;
 
@@ -51,7 +52,7 @@ const exportUserData = async (req, res) => {
 
     res.json(data);
   } catch (error) {
-    console.error('Export error:', error);
+    logControllerError('users.exportUserData', error, req);
     res.status(500).json({
       error: 'Failed to export user data',
     });
@@ -102,7 +103,7 @@ const importUserData = async (req, res) => {
       results,
     });
   } catch (error) {
-    console.error('Import error:', error);
+    logControllerError('users.importUserData', error, req);
     res.status(500).json({
       error: 'Failed to import user data',
     });
@@ -158,7 +159,7 @@ const downloadExportFile = async (req, res) => {
     );
     res.send(fileContent);
   } catch (error) {
-    console.error('Download export error:', error);
+    logControllerError('users.downloadExportFile', error, req);
     res.status(500).json({
       error: 'Failed to generate export file',
     });
@@ -186,7 +187,7 @@ const deleteUserData = async (req, res) => {
 
     res.json({ success: true, ...result });
   } catch (error) {
-    console.error('GDPR deletion error:', error);
+    logControllerError('users.deleteUserData', error, req);
     res.status(500).json({
       error: 'Failed to pseudonymize user data',
     });
@@ -221,7 +222,7 @@ const createExportJob = async (req, res) => {
       job,
     });
   } catch (error) {
-    console.error('Create export job error:', error);
+    logControllerError('users.createExportJob', error, req);
     return res.status(500).json({ error: 'Failed to create export job' });
   }
 };
@@ -244,7 +245,7 @@ const getExportJobStatus = async (req, res) => {
 
     return res.json({ job });
   } catch (error) {
-    console.error('Get export job status error:', error);
+    logControllerError('users.getExportJobStatus', error, req);
     return res.status(500).json({ error: 'Failed to retrieve export job' });
   }
 };
@@ -275,7 +276,7 @@ const cancelExportJob = async (req, res) => {
       job,
     });
   } catch (error) {
-    console.error('Cancel export job error:', error);
+    logControllerError('users.cancelExportJob', error, req);
     const code = error.message.includes('not found')
       ? 404
       : error.message.includes('completed')
