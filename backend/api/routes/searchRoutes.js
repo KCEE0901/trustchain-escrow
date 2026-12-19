@@ -2,6 +2,7 @@ import express from 'express';
 import searchController from '../controllers/searchController.js';
 import adminAuth from '../middleware/adminAuth.js';
 import { createRedisSlidingWindowRateLimiter } from '../middleware/slidingRateLimiter.js';
+import { idempotencyMiddleware } from '../../lib/idempotency.js';
 
 const router = express.Router();
 const publicSearchRateLimit = createRedisSlidingWindowRateLimiter({
@@ -10,6 +11,7 @@ const publicSearchRateLimit = createRedisSlidingWindowRateLimiter({
   windowMs: 60_000,
   message: 'Too many search requests, please try again later.',
 });
+
 
 /**
  * @route  GET /api/search
@@ -51,6 +53,6 @@ router.get('/analytics', adminAuth, searchController.getAnalytics);
  * @desc   Rebuild the Elasticsearch index from the database.
  * @access Admin only
  */
-router.post('/reindex', adminAuth, searchController.reindex);
+router.post('/reindex', adminAuth, idempotencyMiddleware, searchController.reindex);
 
 export default router;
