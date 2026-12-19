@@ -1,6 +1,6 @@
 import express from 'express';
 import reputationController from '../controllers/reputationController.js';
-import { cacheResponse, TTL } from '../middleware/cache.js';
+import { cacheResponse, invalidateOn, TTL } from '../middleware/cache.js';
 import { reputationSearchRateLimit } from '../../middleware/rateLimit.js';
 import { createRedisSlidingWindowRateLimiter } from '../middleware/slidingRateLimiter.js';
 
@@ -30,9 +30,14 @@ router.get(
 
 /**
  * @route  POST /api/reputation/admin/recalculate
- * Admin-only: recompute all scores from event history
+ * Admin-only: recompute all scores from event history. Successful
+ * recalculations invalidate leaderboard and address caches.
  */
-router.post('/admin/recalculate', reputationController.recalculate);
+router.post(
+  '/admin/recalculate',
+  invalidateOn({ tags: ['reputation', 'reputation:leaderboard'] }),
+  reputationController.recalculate,
+);
 
 /**
  * @route  GET /api/reputation/:address
