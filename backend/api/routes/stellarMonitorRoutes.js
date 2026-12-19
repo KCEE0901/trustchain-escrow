@@ -14,6 +14,7 @@ import express from 'express';
 import stellarMonitorController from '../controllers/stellarMonitorController.js';
 import authMiddleware from '../middleware/auth.js';
 import adminAuth from '../middleware/adminAuth.js';
+import { paginationQuery, handleValidationErrors } from '../middleware/validation.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -34,12 +35,14 @@ router.post('/transactions', stellarMonitorController.trackTransaction);
  * @route  GET /api/stellar-monitor/transactions
  * @desc   List recent monitored transactions with optional status filter
  */
-router.get('/transactions', stellarMonitorController.listTransactions);
+const validatePagination = [...paginationQuery, handleValidationErrors];
+
+router.get('/transactions', validatePagination, stellarMonitorController.listTransactions);
 
 /**
  * @route  GET /api/stellar-monitor/review
  * @desc   Admin-only: list transactions stuck pending or requiring manual review
  */
-router.get('/review', adminAuth, stellarMonitorController.listReviewNeeded);
+router.get('/review', adminAuth, validatePagination, stellarMonitorController.listReviewNeeded);
 
 export default router;
