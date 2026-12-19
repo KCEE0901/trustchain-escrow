@@ -2,6 +2,7 @@ import express from 'express';
 import { idempotencyMiddleware } from '../../lib/idempotency.js';
 import webhookController from '../controllers/webhookController.js';
 import { createSlidingWindowRateLimiter } from '../middleware/rateLimiter.js';
+import { buildCacheKey, cacheResponse, invalidateOn, TTL } from '../middleware/cache.js';
 
 const router = express.Router();
 
@@ -20,9 +21,40 @@ const subscribeRateLimit = createSlidingWindowRateLimiter({
   message: 'Too many webhook subscription requests — try again later',
 });
 
-router.post('/subscribe', subscribeRateLimit, idempotencyMiddleware, webhookController.subscribe);
-router.get('/', webhookController.listSubscriptions);
-router.delete('/:id', webhookController.deleteSubscription);
-router.get('/:id/deliveries', webhookController.getDeliveries);
+// Subscription lists are private to the authenticated wallet. The actor is
+// part of the key because the default cache key only scopes by tenant and
+// would otherwise allow one wallet to receive another wallet's list.
+const actorCacheKey = (req) =>
+  `${buildCacheKey(req)}:actor:${encodeURIComponent(req.user?.address ?? 'unknown')}`;
+const actorCacheTags = (req) => [`webhooks`, `webhooks:actor:${req.user?.address ?? 'unknown'}`];
+
+// Mutations invalidate the same actor-scoped tag used by the list endpoint.
+// Delivery history remains uncached because queued retries can change it
+// independently of an HTTP request.
+router.post(
+  '/subscribe',
+  subscribeRateLimit,
+  invalidateOn({ tags: actorCacheTags }),
+  idempotencyMiddleware,
+  webhookController.subscribe,
+);
+router.get(
+  '/',
+  cacheResponse({ ttl: TTL.LIST, tags: actorCacheTags, keyFn: actorCacheKey }),
+  webhookController.listSubscriptions,
+);
+router.delete(
+  '/:id',
+  invalidateOn({ tags: (req) => [...actorCacheTags(req), `webhook:${req.params.id}`] }),
+  webhookController.deleteSubscription,
+);
+router.get(
+  '/:id/deliveries',
+  (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  },
+  webhookController.getDeliveries,
+);
 
 export default router;
