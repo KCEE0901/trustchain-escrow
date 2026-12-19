@@ -87,7 +87,11 @@ const createTenant = async (req, res) => {
 
 const getTenant = async (req, res) => {
   try {
-    const { tenantId } = req.params;
+    const tenantId = req.params.tenantId || req.tenant?.id;
+
+    if (!tenantId) {
+      return res.status(400).json({ error: 'Tenant identifier required' });
+    }
 
     const tenant = await withTenantScopeBypassed(() =>
       prisma.tenant.findFirst({
@@ -157,7 +161,11 @@ const updateTenant = async (req, res) => {
 
 const getTenantMetrics = async (req, res) => {
   try {
-    const { tenantId } = req.params;
+    const tenantId = req.params.tenantId || req.tenant?.id;
+
+    if (!tenantId) {
+      return res.status(400).json({ error: 'Tenant identifier required' });
+    }
 
     const tenant = await withTenantScopeBypassed(() =>
       prisma.tenant.findFirst({
