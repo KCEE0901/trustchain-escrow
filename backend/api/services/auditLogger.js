@@ -39,6 +39,18 @@ export const ArbitratorAction = {
 /** Genesis hash used when there is no previous entry. */
 const GENESIS_HASH = '0'.repeat(64);
 
+// Audit callers may retry after a timeout. Keep the completed record and the
+// in-flight write by actor-scoped idempotency key so a retry cannot append a
+// second audit entry. The key is deliberately optional for existing callers.
+const idempotencyResults = new Map();
+const idempotencyInFlight = new Map();
+
+function scopedIdempotencyKey(entry) {
+  const raw = entry?.idempotencyKey ?? entry?.metadata?.idempotencyKey;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return `${entry?.actor ?? ''}:${raw.trim().slice(0, 128)}`;
+}
+
 /**
  * Computes the hash for a single log entry.
  *
@@ -91,7 +103,7 @@ async function getChainTip() {
  * @param {string} [entry.ipAddress]
  * @returns {Promise<object|null>}   - Created record, or null on failure
  */
-export async function logArbitratorAction(entry) {
+async function writeArbitratorAction(entry) {
   try {
     const prevHash = await getChainTip();
     const timestamp = new Date();
@@ -146,6 +158,36 @@ export async function logArbitratorAction(entry) {
     });
     return null;
   }
+}
+
+/**
+ * Append an arbitrator audit entry once per actor-scoped idempotency key.
+ * Retries share the original in-flight promise and receive the same record.
+ */
+export async function logArbitratorAction(entry) {
+  const key = scopedIdempotencyKey(entry);
+  if (!key) return writeArbitratorAction(entry);
+
+  const completed = idempotencyResults.get(key);
+  if (completed) return completed;
+
+  const pending = idempotencyInFlight.get(key);
+  if (pending) return pending;
+
+  const operation = writeArbitratorAction(entry);
+  idempotencyInFlight.set(key, operation);
+  try {
+    const record = await operation;
+    if (record) idempotencyResults.set(key, record);
+    return record;
+  } finally {
+    idempotencyInFlight.delete(key);
+  }
+}
+
+export function _resetAuditIdempotency() {
+  idempotencyResults.clear();
+  idempotencyInFlight.clear();
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
