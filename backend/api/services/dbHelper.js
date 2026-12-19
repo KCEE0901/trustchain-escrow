@@ -35,6 +35,25 @@ export function isDeadlockError(err) {
 }
 
 /**
+ * Convert a database failure to the API's standard error envelope without
+ * exposing driver-specific fields. Callers can pass the returned value to
+ * their response helper while the original error remains available for logs.
+ *
+ * @param {unknown} err
+ * @param {string|null} [requestId]
+ * @returns {{error: {code: string, message: string, requestId: string|null}}}
+ */
+export function errorEnvelope(err, requestId = null) {
+  const code = typeof err?.code === 'string' && err.code ? err.code : 'INTERNAL_ERROR';
+  const message = typeof err?.message === 'string' && err.message
+    ? err.message
+    : 'Database operation failed';
+  return { error: { code, message, requestId: requestId ?? null } };
+}
+
+export const standardErrorEnvelope = errorEnvelope;
+
+/**
  * Execute a Prisma transaction with automatic deadlock retry.
  *
  * @template T
@@ -47,7 +66,12 @@ export function isDeadlockError(err) {
  */
 export async function withRetryTransaction(
   fn,
-  { maxRetries = MAX_RETRIES, baseDelayMs = BASE_DELAY_MS, isolationLevel = 'ReadCommitted' } = {},
+  {
+    maxRetries = MAX_RETRIES,
+    baseDelayMs = BASE_DELAY_MS,
+    isolationLevel = 'ReadCommitted',
+    requestId = null,
+  } = {},
 ) {
   let attempt = 0;
 
@@ -64,6 +88,15 @@ export async function withRetryTransaction(
             attempts: attempt,
             error: err?.message,
             code: err?.code,
+          });
+        }
+        // Preserve the original thrown error for existing callers, while
+        // exposing the standard response shape to API error handlers.
+        if (err && (typeof err === 'object' || typeof err === 'function')) {
+          Object.defineProperty(err, 'envelope', {
+            value: errorEnvelope(err, requestId),
+            enumerable: false,
+            configurable: true,
           });
         }
         throw err;
@@ -85,4 +118,10 @@ export async function withRetryTransaction(
   }
 }
 
-export default { withRetryTransaction, isDeadlockError, DEADLOCK_CODES };
+export default {
+  withRetryTransaction,
+  isDeadlockError,
+  DEADLOCK_CODES,
+  errorEnvelope,
+  standardErrorEnvelope,
+};
