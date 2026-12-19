@@ -33,7 +33,7 @@ router.get('/:address/stats', validateAddress, userController.getUserStats);
  * @desc   Export all user data in JSON format
  * @returns { version, exportedAt, userAddress, data: { escrows, payments, kyc, reputation } }
  */
-router.get('/:address/export', exportRateLimit, exportController.exportUserData);
+router.get('/:address/export', validateAddress, exportRateLimit, exportController.exportUserData);
 
 /**
  * @route  POST /api/users/:address/import
@@ -41,39 +41,62 @@ router.get('/:address/export', exportRateLimit, exportController.exportUserData)
  * @body   { data: {...}, mode: 'merge' | 'replace' }
  * @returns { success, results }
  */
-router.post('/:address/import', authorizeParamAddress('address'), exportController.importUserData);
+router.post(
+  '/:address/import',
+  validateAddress,
+  authorizeParamAddress('address'),
+  exportController.importUserData,
+);
 
 /**
  * @route  GET /api/users/:address/export/file
  * @desc   Download user data as a file
  * @returns { file: 'data.json', content: {...} }
  */
-router.get('/:address/export/file', exportRateLimit, exportController.downloadExportFile);
+router.get(
+  '/:address/export/file',
+  validateAddress,
+  exportRateLimit,
+  exportController.downloadExportFile,
+);
 
 /**
  * @route  POST /api/users/:address/export/jobs
  * @desc   Queue a background export job
  */
-router.post('/:address/export/jobs', exportRateLimit, exportController.createExportJob);
+router.post(
+  '/:address/export/jobs',
+  validateAddress,
+  exportRateLimit,
+  exportController.createExportJob,
+);
 
 /**
  * @route  GET /api/users/:address/export/jobs/:jobId
  * @desc   Get status of an export job
  */
-router.get('/:address/export/jobs/:jobId', exportController.getExportJobStatus);
+router.get('/:address/export/jobs/:jobId', validateAddress, exportController.getExportJobStatus);
 
 /**
  * @route  POST /api/users/:address/export/jobs/:jobId/cancel
  * @route  DELETE /api/users/:address/export/jobs/:jobId
  * @desc   Cancel a queued or running export job
  */
-router.post('/:address/export/jobs/:jobId/cancel', exportController.cancelExportJob);
-router.delete('/:address/export/jobs/:jobId', exportController.cancelExportJob);
+router.post(
+  '/:address/export/jobs/:jobId/cancel',
+  validateAddress,
+  exportController.cancelExportJob,
+);
+router.delete(
+  '/:address/export/jobs/:jobId',
+  validateAddress,
+  exportController.cancelExportJob,
+);
 
 /**
  * @route  DELETE /api/users/:address/data
  * @desc   Pseudonymize user data for GDPR deletion/admin retention
  */
-router.delete('/:address/data', adminAuth, exportController.deleteUserData);
+router.delete('/:address/data', validateAddress, adminAuth, exportController.deleteUserData);
 
 export default router;
