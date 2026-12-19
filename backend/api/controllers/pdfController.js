@@ -31,6 +31,41 @@ function handleErrors(req, res) {
   return false;
 }
 
+function pdfTimeoutMs() {
+  const value = Number(process.env.PDF_ROUTE_TIMEOUT_MS ?? 5000);
+  return Number.isInteger(value) && value >= 50 && value <= 30000 ? value : 5000;
+}
+
+function isTransientPdfError(error) {
+  return error?.name === 'AbortError' || error?.code === 'ETIMEDOUT' ||
+    ['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN'].includes(error?.code) ||
+    /timeout|timed out/i.test(error?.message ?? '');
+}
+
+async function runPdfDependency(operation) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(operation),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error('PDF dependency timed out');
+            error.code = 'ETIMEDOUT';
+            reject(error);
+          }, pdfTimeoutMs());
+          timer.unref?.();
+        }),
+      ]);
+    } catch (error) {
+      if (!isTransientPdfError(error) || attempt === 1) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('PDF dependency unavailable');
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 /**
@@ -40,11 +75,11 @@ function handleErrors(req, res) {
 export async function generatePdf(req, res) {
   if (handleErrors(req, res)) return;
   try {
-    const result = await generateEscrowPdf(req.params.id);
+    const result = await runPdfDependency(() => generateEscrowPdf(req.params.id));
     res.status(201).json(result);
   } catch (err) {
     logControllerError('pdfController.generatePdf', err);
-    const status = err.statusCode ?? 500;
+    const status = err.statusCode ?? (err.code === 'ETIMEDOUT' ? 504 : 500);
     res.status(status).json({ error: err.message });
   }
 }
@@ -57,11 +92,11 @@ export async function signPdfHandler(req, res) {
   if (handleErrors(req, res)) return;
   try {
     const { walletAddress, signature } = req.body;
-    const result = await signPdf(req.params.id, walletAddress, signature);
+    const result = await runPdfDependency(() => signPdf(req.params.id, walletAddress, signature));
     res.json(result);
   } catch (err) {
     logControllerError('pdfController.signPdf', err);
-    const status = err.statusCode ?? 500;
+    const status = err.statusCode ?? (err.code === 'ETIMEDOUT' ? 504 : 500);
     res.status(status).json({ error: err.message });
   }
 }
