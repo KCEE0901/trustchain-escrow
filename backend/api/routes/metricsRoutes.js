@@ -8,6 +8,7 @@
 import express from 'express';
 import { register, cacheSize } from '../../lib/metrics.js';
 import cache from '../../lib/cache.js';
+import { idempotencyMiddleware } from '../../lib/idempotency.js';
 
 const router = express.Router();
 
@@ -32,7 +33,7 @@ function metricsAuth(req, res, next) {
 }
 
 // ── GET /metrics ──────────────────────────────────────────────────────────────
-router.get('/', metricsAuth, async (req, res) => {
+router.get('/', idempotencyMiddleware, metricsAuth, async (req, res) => {
   try {
     // Keep cache size gauge in sync
     cacheSize.set(cache.size());
