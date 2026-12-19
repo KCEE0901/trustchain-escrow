@@ -1,8 +1,10 @@
 import express from 'express';
+import { query } from 'express-validator';
 import searchController from '../controllers/searchController.js';
 import adminAuth from '../middleware/adminAuth.js';
 import { createRedisSlidingWindowRateLimiter } from '../middleware/slidingRateLimiter.js';
 import { idempotencyMiddleware } from '../../lib/idempotency.js';
+import { validate } from '../middleware/validation.js';
 
 const router = express.Router();
 const publicSearchRateLimit = createRedisSlidingWindowRateLimiter({
@@ -12,7 +14,16 @@ const publicSearchRateLimit = createRedisSlidingWindowRateLimiter({
   message: 'Too many search requests, please try again later.',
 });
 
-
+const searchPaginationRules = [
+  query('page')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 1_000_000 })
+    .withMessage('page must be an integer between 1 and 1000000'),
+  query('limit')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 100 })
+    .withMessage('limit must be an integer between 1 and 100'),
+];
 /**
  * @route  GET /api/search
  * @desc   Full-text search over escrows with fuzzy matching, filters, and facets.
@@ -26,11 +37,16 @@ const publicSearchRateLimit = createRedisSlidingWindowRateLimiter({
  * @query  dateTo      {string}  ISO date — createdAt <= dateTo
  * @query  sortBy      {string}  createdAt | totalAmount | status  (default: createdAt)
  * @query  sortOrder   {string}  asc | desc  (default: desc)
- * @query  page        {number}  default 1
+ * @query  page        {number}  default 1, max 1,000,000
  * @query  limit       {number}  default 20, max 100
  * @returns { data, page, limit, total, totalPages, hasNextPage, hasPreviousPage, facets }
  */
-router.get('/', publicSearchRateLimit, searchController.searchEscrows);
+router.get(
+  '/',
+  publicSearchRateLimit,
+  validate(searchPaginationRules),
+  searchController.searchEscrows,
+);
 
 /**
  * @route  GET /api/search/suggest
