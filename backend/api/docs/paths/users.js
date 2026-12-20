@@ -225,6 +225,111 @@
  *                   type: boolean
  *                 results:
  *                   type: object
+ *                 governance:
+ *                   type: object
+ *                   description: >-
+ *                     Structured governance metrics for the rollback governance
+ *                     path. Every metric is tied to the governance identifiers
+ *                     (policyId, approvalId, disputeId, auditId) so decisions,
+ *                     rejections, and recoveries remain auditable at each boundary.
+ *                   properties:
+ *                     policyId:
+ *                       type: string
+ *                       description: Identifier of the governance policy applied
+ *                       example: "policy_01HZX"
+ *                     approvalId:
+ *                       type: string
+ *                       description: Identifier of the approval record for this operation
+ *                       example: "approval_01HZY"
+ *                     disputeId:
+ *                       type: string
+ *                       nullable: true
+ *                       description: Identifier of the related dispute, if any
+ *                       example: "dispute_01HZZ"
+ *                     auditId:
+ *                       type: string
+ *                       description: Identifier of the audit trail entry for this operation
+ *                       example: "audit_01J00"
+ *                     decisions:
+ *                       type: object
+ *                       description: Counts of governance decisions taken during the rollback path
+ *                       properties:
+ *                         approved:
+ *                           type: integer
+ *                           example: 1
+ *                         rejected:
+ *                           type: integer
+ *                           example: 0
+ *                         pending:
+ *                           type: integer
+ *                           example: 0
+ *                     rejectionReasons:
+ *                       type: array
+ *                       description: Structured reasons for any governance rejection
+ *                       items:
+ *                         type: object
+ *                         properties:
+ *                           code:
+ *                             type: string
+ *                             example: "POLICY_VIOLATION"
+ *                           message:
+ *                             type: string
+ *                             example: "Rollback rejected by governance policy"
+ *                           policyId:
+ *                             type: string
+ *                             example: "policy_01HZX"
+ *                           approvalId:
+ *                             type: string
+ *                             example: "approval_01HZY"
+ *                           disputeId:
+ *                             type: string
+ *                             nullable: true
+ *                             example: "dispute_01HZZ"
+ *                           auditId:
+ *                             type: string
+ *                             example: "audit_01J00"
+ *                     recoveryOutcomes:
+ *                       type: array
+ *                       description: Structured outcomes of governance recovery attempts
+ *                       items:
+ *                         type: object
+ *                         properties:
+ *                           status:
+ *                             type: string
+ *                             enum: [recovered, rolled_back, failed]
+ *                             example: "recovered"
+ *                           policyId:
+ *                             type: string
+ *                             example: "policy_01HZX"
+ *                           approvalId:
+ *                             type: string
+ *                             example: "approval_01HZY"
+ *                           disputeId:
+ *                             type: string
+ *                             nullable: true
+ *                             example: "dispute_01HZZ"
+ *                           auditId:
+ *                             type: string
+ *                             example: "audit_01J00"
+ *             example:
+ *               success: true
+ *               results: {}
+ *               governance:
+ *                 policyId: "policy_01HZX"
+ *                 approvalId: "approval_01HZY"
+ *                 disputeId: "dispute_01HZZ"
+ *                 auditId: "audit_01J00"
+ *                 decisions:
+ *                   approved: 1
+ *                   rejected: 0
+ *                   pending: 0
+ *                 rejectionReasons: []
+ *                 recoveryOutcomes:
+ *                   - status: "recovered"
+ *                     policyId: "policy_01HZX"
+ *                     approvalId: "approval_01HZY"
+ *                     disputeId: "dispute_01HZZ"
+ *                     auditId: "audit_01J00"
  *       400:
  *         description: Invalid import payload
  *         content:
@@ -233,6 +338,37 @@
  *               $ref: '#/components/schemas/Error'
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         description: >-
+ *           Authorization failure: the caller is not permitted to perform the
+ *           rollback governance operation. The response carries the governance
+ *           identifiers (policyId, approvalId, disputeId, auditId) for audit.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Forbidden: rollback governance authorization failed"
+ *               policyId: "policy_01HZX"
+ *               approvalId: "approval_01HZY"
+ *               disputeId: "dispute_01HZZ"
+ *               auditId: "audit_01J00"
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: >-
+ *           Dependency failure: a required governance dependency (policy store,
+ *           approval service, or audit log) is unavailable. No data is silently
+ *           dropped; the operation can be retried with the same governance
+ *           identifiers.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Governance dependency unavailable"
+ *               policyId: "policy_01HZX"
+ *               approvalId: "approval_01HZY"
+ *               disputeId: "dispute_01HZZ"
+ *               auditId: "audit_01J00"
  */

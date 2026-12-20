@@ -32,12 +32,60 @@ const MAX_KEY_ATTEMPTS = 5;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const LOCK_MS = 30 * 60 * 1000; // 30 minutes
 
+/** Number of attempts made against the brute-force guard before giving up. */
+export const ADMIN_AUTH_RETRY_ATTEMPTS = Number(process.env.ADMIN_AUTH_RETRY_ATTEMPTS) || 2;
+/** Per-attempt timeout (ms) for brute-force guard dependency calls. */
+export const ADMIN_AUTH_TIMEOUT_MS = Number(process.env.ADMIN_AUTH_TIMEOUT_MS) || 2000;
+
 const bruteForce = createBruteForceGuard({
   prefix: 'admin-auth',
   maxAttempts: MAX_KEY_ATTEMPTS,
   windowMs: ATTEMPT_WINDOW_MS,
   lockMs: LOCK_MS,
 });
+
+/**
+ * Runs a dependency call with a bounded timeout and a bounded number of retries.
+ * Rejects with `code: 'ADMIN_AUTH_DEPENDENCY_UNAVAILABLE'` when the timeout or
+ * retry budget is exhausted so callers can emit a defined governance response.
+ */
+async function withRetryAndTimeout(fn, { attempts = ADMIN_AUTH_RETRY_ATTEMPTS, timeoutMs = ADMIN_AUTH_TIMEOUT_MS } = {}) {
+  const maxAttempts = Math.max(1, Number(attempts) || 1);
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let timer;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('dependency timeout')), timeoutMs);
+      });
+      return await Promise.race([Promise.resolve().then(fn), timeout]);
+    } catch (err) {
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const error = new Error(lastError?.message || 'dependency unavailable');
+  error.code = 'ADMIN_AUTH_DEPENDENCY_UNAVAILABLE';
+  error.attempts = maxAttempts;
+  throw error;
+}
+
+/**
+ * Extracts governance identifiers (policy, approval, dispute, audit) from request
+ * headers or an existing `req.governanceContext`, so they survive every auth
+ * boundary and can be attached to audit/error responses.
+ */
+function extractGovernanceContext(req) {
+  const existing = req.governanceContext || {};
+  const header = (name) => req.headers?.[name];
+  return {
+    policyId: existing.policyId || header('x-policy-id') || null,
+    approvalId: existing.approvalId || header('x-approval-id') || null,
+    disputeId: existing.disputeId || header('x-dispute-id') || null,
+    auditId: existing.auditId || header('x-audit-id') || null,
+  };
+}
 
 function clientIp(req) {
   return (
@@ -84,6 +132,9 @@ export function verifyAdminToken(token) {
  * @param {import('express').NextFunction} next
  */
 const adminAuth = async (req, res, next) => {
+  // Preserve governance identifiers at every auth boundary.
+  req.governanceContext = extractGovernanceContext(req);
+
   // ── Preferred path: short-lived admin session token ─────────────────────────
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) {
@@ -105,7 +156,25 @@ const adminAuth = async (req, res, next) => {
 
   const ip = clientIp(req);
 
-  const lockTtl = await bruteForce.lockTtl(ip);
+  let lockTtl;
+  try {
+    lockTtl = await withRetryAndTimeout(() => bruteForce.lockTtl(ip));
+  } catch (err) {
+    log.error({
+      msg: 'admin_auth_dependency_unavailable',
+      dependency: 'bruteForce.lockTtl',
+      ip,
+      path: req.originalUrl,
+      governance: req.governanceContext,
+      attempts: err.attempts,
+      error: err.message,
+    });
+    return res.status(503).json({
+      error: 'Admin authentication dependency unavailable. Retry later.',
+      code: 'ADMIN_AUTH_DEPENDENCY_UNAVAILABLE',
+    });
+  }
+
   if (lockTtl > 0) {
     res.set('Retry-After', String(Math.ceil(lockTtl / 1000)));
     return res
@@ -119,7 +188,25 @@ const adminAuth = async (req, res, next) => {
   }
 
   if (!safeEqual(providedKey, adminKey)) {
-    const { failures, locked } = await bruteForce.recordFailure(ip);
+    let failureResult;
+    try {
+      failureResult = await withRetryAndTimeout(() => bruteForce.recordFailure(ip));
+    } catch (err) {
+      log.error({
+        msg: 'admin_auth_dependency_unavailable',
+        dependency: 'bruteForce.recordFailure',
+        ip,
+        path: req.originalUrl,
+        governance: req.governanceContext,
+        attempts: err.attempts,
+        error: err.message,
+      });
+      return res.status(503).json({
+        error: 'Admin authentication dependency unavailable. Retry later.',
+        code: 'ADMIN_AUTH_DEPENDENCY_UNAVAILABLE',
+      });
+    }
+    const { failures, locked } = failureResult;
     if (locked) {
       // Alert log — wire to SIEM / on-call in production.
       log.error({
@@ -128,13 +215,20 @@ const adminAuth = async (req, res, next) => {
         failures,
         lockMs: LOCK_MS,
         path: req.originalUrl,
+        governance: req.governanceContext,
       });
       res.set('Retry-After', String(Math.ceil(LOCK_MS / 1000)));
       return res
         .status(429)
         .json({ error: 'Too many failed attempts. Try again later.', code: 'ADMIN_AUTH_LOCKED' });
     }
-    log.warn({ msg: 'admin_auth_invalid_key', ip, failures, path: req.originalUrl });
+    log.warn({
+      msg: 'admin_auth_invalid_key',
+      ip,
+      failures,
+      path: req.originalUrl,
+      governance: req.governanceContext,
+    });
     return res.status(403).json({ error: 'Invalid admin API key.' });
   }
 
@@ -144,6 +238,7 @@ const adminAuth = async (req, res, next) => {
 };
 
 export function optionalAdminAuth(req, _res, next) {
+  req.governanceContext = extractGovernanceContext(req);
   const adminKey = process.env.ADMIN_API_KEY;
   const providedKey = req.headers['x-admin-api-key'];
 
