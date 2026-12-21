@@ -15,8 +15,45 @@
  */
 
 import { createModuleLogger } from '../../config/logger.js';
+import { idempotencyMiddleware } from '../../lib/idempotency.js';
 
 const log = createModuleLogger('roleGuard');
+
+const MUTATING_METHODS = new Set(['POST', 'PATCH', 'PUT']);
+
+/**
+ * Extract Trustchain governance context identifiers from the request so they
+ * are preserved across idempotency scoping and logs.
+ * @param {import('express').Request} req
+ */
+function extractGovernanceContext(req) {
+  return {
+    policyId: req.policyId ?? req.params?.policyId ?? req.body?.policyId ?? null,
+    approvalId: req.approvalId ?? req.params?.approvalId ?? req.body?.approvalId ?? null,
+    disputeId: req.disputeId ?? req.params?.disputeId ?? req.body?.disputeId ?? null,
+    auditId: req.auditId ?? req.params?.auditId ?? req.body?.auditId ?? null,
+  };
+}
+
+/**
+ * Resolve the idempotency key from the request headers. Returns null when no
+ * key is present; throws on malformed input so the caller can fail closed
+ * instead of silently dropping the key.
+ * @param {import('express').Request} req
+ */
+function resolveIdempotencyKey(req) {
+  const raw = req.headers?.['idempotency-key'];
+  if (raw === undefined || raw === null) return null;
+  const key = Array.isArray(raw) ? raw[0] : String(raw);
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.length > 255) {
+    const err = new Error('Invalid Idempotency-Key header.');
+    err.code = 'INVALID_IDEMPOTENCY_KEY';
+    throw err;
+  }
+  return trimmed;
+}
+=======
 
 // ── Role definitions ──────────────────────────────────────────────────────────
 
@@ -112,6 +149,65 @@ export function checkPermission(requiredRole, action) {
         path: req.path,
       });
       return res.status(403).json({ error: `Forbidden: action '${action}' not permitted.` });
+    }
+
+    // Admin threshold path: mutating requests carrying an Idempotency-Key are
+    // delegated to the shared idempotency middleware so safe retries replay the
+    // prior response and conflicting payloads return the standard envelopes.
+    const isMutating = MUTATING_METHODS.has(String(req.method || '').toUpperCase());
+    if (isMutating) {
+      let idempotencyKey;
+      try {
+        idempotencyKey = resolveIdempotencyKey(req);
+      } catch (err) {
+        log.warn({
+          message: 'rbac_idempotency_key_invalid',
+          action,
+          requiredRole,
+          address: user.address,
+          path: req.path,
+          ...extractGovernanceContext(req),
+        });
+        return res.status(400).json({
+          error: 'Bad Request: invalid Idempotency-Key header.',
+          code: 'INVALID_IDEMPOTENCY_KEY',
+        });
+      }
+
+      if (idempotencyKey) {
+        const governanceContext = extractGovernanceContext(req);
+        req.idempotencyContext = { ...(req.idempotencyContext || {}), ...governanceContext };
+        log.info({
+          message: 'rbac_idempotency_delegated',
+          action,
+          requiredRole,
+          address: user.address,
+          path: req.path,
+          ...governanceContext,
+        });
+
+        try {
+          const delegate = idempotencyMiddleware({
+            scope: `roleGuard:${action}`,
+            context: governanceContext,
+          });
+          return delegate(req, res, next);
+        } catch (err) {
+          log.error({
+            message: 'rbac_idempotency_dependency_failed',
+            action,
+            requiredRole,
+            address: user.address,
+            path: req.path,
+            error: err?.message,
+            ...governanceContext,
+          });
+          return res.status(503).json({
+            error: 'Service Unavailable: idempotency dependency failed.',
+            code: 'IDEMPOTENCY_DEPENDENCY_FAILED',
+          });
+        }
+      }
     }
 
     return next();

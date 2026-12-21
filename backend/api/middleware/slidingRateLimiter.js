@@ -15,6 +15,35 @@ const redis = new IORedis(
 
 const makeMember = (now) => `${now}-${Math.random().toString(36).slice(2, 8)}`;
 
+const GOVERNANCE_ID_FIELDS = ['policyId', 'approvalId', 'disputeId', 'auditId'];
+
+/**
+ * Extracts Trustchain governance identifiers from the request so they can be
+ * carried through rate-limit rejections and dependency-failure logs.
+ */
+function extractGovernanceContext(req) {
+  const context = {};
+  const sources = [req?.governance, req?.headers, req?.body, req?.query, req];
+  for (const field of GOVERNANCE_ID_FIELDS) {
+    for (const source of sources) {
+      const value = source?.[field] ?? source?.[field.toLowerCase()];
+      if (value !== undefined && value !== null && value !== '') {
+        context[field] = value;
+        break;
+      }
+    }
+  }
+  return context;
+}
+
+/**
+ * Builds the standard error envelope: { error: { code, message, ...extras } }.
+ */
+function buildErrorEnvelope(code, message, extras = {}) {
+  return { error: { code, message, ...extras } };
+}
+=======
+
 async function record(redisClient, key, windowMs, now = Date.now()) {
   const member = makeMember(now);
   const cutoff = now - windowMs;
@@ -74,20 +103,30 @@ export function createRedisSlidingWindowRateLimiter({
       const now = Date.now();
       const key = getKey(req);
 
+      const governance = extractGovernanceContext(req);
+
       // Burst protection
       if (burstMax !== undefined) {
         const burstKey = `${key}:burst`;
         const burstCount = await count(redisClient, burstKey, burstWindowMs, now);
         if (burstCount >= burstMax) {
-          res.set('Retry-After', String(Math.ceil(burstWindowMs / 1000)));
+          const retryAfter = Math.ceil(burstWindowMs / 1000);
+          res.set('Retry-After', String(retryAfter));
           res.set('X-RateLimit-Limit', String(max));
           res.set('X-RateLimit-Remaining', '0');
           return res
             .status(429)
-            .json({ error: message, code: 'RATE_LIMIT_EXCEEDED', reason: 'burst' });
+            .json(
+              buildErrorEnvelope('RATE_LIMIT_EXCEEDED', message, {
+                reason: 'burst',
+                retryAfter,
+                ...governance,
+              }),
+            );
         }
         await record(redisClient, `${key}:burst`, burstWindowMs, now);
       }
+=======
 
       const c = await count(redisClient, key, windowMs, now);
 
@@ -98,18 +137,32 @@ export function createRedisSlidingWindowRateLimiter({
       if (c >= max) {
         const oldestTs = await oldest(redisClient, key);
         const retryAfterMs = oldestTs ? oldestTs + windowMs - now : windowMs;
-        res.set('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+        const retryAfter = Math.max(1, Math.ceil(retryAfterMs / 1000));
+        res.set('Retry-After', String(retryAfter));
         res.set('X-RateLimit-Remaining', '0');
-        return res.status(429).json({ error: message, code: 'RATE_LIMIT_EXCEEDED' });
+        return res
+          .status(429)
+          .json(
+            buildErrorEnvelope('RATE_LIMIT_EXCEEDED', message, {
+              retryAfter,
+              ...governance,
+            }),
+          );
       }
 
       await record(redisClient, key, windowMs, now);
       return next();
     } catch (err) {
-      // On Redis errors, fail open: log and continue to avoid blocking traffic
-      console.error('[rateLimiter] Redis error, failing open:', err?.message || err);
+      // On Redis errors, fail open: log governance context and continue to avoid blocking traffic
+      const governance = extractGovernanceContext(req);
+      console.error('[rateLimiter] Redis error, failing open:', {
+        message: err?.message || String(err),
+        code: err?.code,
+        ...governance,
+      });
       return next();
     }
+=======
   };
 }
 
@@ -177,3 +230,122 @@ export function createBruteForceGuard({
 }
 
 export default createRedisSlidingWindowRateLimiter;
+
+/**
+ * Regression check for the standard error envelope on rejection and the
+ * fail-open behavior (with governance context logging) on dependency failure.
+ * Exported for tests; not part of the public middleware API.
+ */
+export async function __regressionCheckSlidingRateLimiterEnvelope() {
+  const makeRes = () => {
+    const headers = {};
+    const res = {
+      statusCode: 200,
+      body: null,
+      headers,
+      set(name, value) {
+        headers[name] = value;
+        return res;
+      },
+      status(code) {
+        res.statusCode = code;
+        return res;
+      },
+      json(payload) {
+        res.body = payload;
+        return res;
+      },
+    };
+    return res;
+  };
+
+  const governance = {
+    policyId: 'policy-1',
+    approvalId: 'approval-1',
+    disputeId: 'dispute-1',
+    auditId: 'audit-1',
+  };
+
+  // Rejection path: standard envelope with governance identifiers preserved.
+  const rejectingClient = {
+    zremrangebyscore: async () => 0,
+    zcard: async () => 5,
+    zrange: async () => ['member', String(Date.now() - 1_000)],
+    multi: () => ({
+      zadd() {},
+      zremrangebyscore() {},
+      zcard() {},
+      exec: async () => [[null, 1], [null, 0], [null, 1]],
+    }),
+  };
+  const limiter = createRedisSlidingWindowRateLimiter({
+    max: 5,
+    redisClient: rejectingClient,
+  });
+  const res = makeRes();
+  let nextCalled = false;
+  await limiter({ governance, headers: {}, ip: '127.0.0.1' }, res, () => {
+    nextCalled = true;
+  });
+  if (res.statusCode !== 429 || nextCalled) {
+    throw new Error('regression: expected 429 rejection');
+  }
+  const err = res.body?.error;
+  if (
+    !err ||
+    err.code !== 'RATE_LIMIT_EXCEEDED' ||
+    typeof err.message !== 'string' ||
+    err.policyId !== governance.policyId ||
+    err.approvalId !== governance.approvalId ||
+    err.disputeId !== governance.disputeId ||
+    err.auditId !== governance.auditId
+  ) {
+    throw new Error('regression: rejection did not use standard error envelope');
+  }
+
+  // Dependency-failure path: fail open and log governance context.
+  const failingClient = {
+    zremrangebyscore: async () => {
+      throw new Error('redis down');
+    },
+    zcard: async () => {
+      throw new Error('redis down');
+    },
+    zrange: async () => [],
+    multi: () => ({
+      zadd() {},
+      zremrangebyscore() {},
+      zcard() {},
+      exec: async () => {
+        throw new Error('redis down');
+      },
+    }),
+  };
+  const failingLimiter = createRedisSlidingWindowRateLimiter({
+    max: 5,
+    redisClient: failingClient,
+  });
+  const failRes = makeRes();
+  let failNext = false;
+  const originalError = console.error;
+  let logged = null;
+  console.error = (...args) => {
+    logged = args;
+  };
+  try {
+    await failingLimiter({ governance, headers: {}, ip: '127.0.0.1' }, failRes, () => {
+      failNext = true;
+    });
+  } finally {
+    console.error = originalError;
+  }
+  if (!failNext) {
+    throw new Error('regression: expected fail-open on dependency failure');
+  }
+  const loggedContext = logged?.[1];
+  if (!loggedContext || loggedContext.auditId !== governance.auditId) {
+    throw new Error('regression: dependency failure did not log governance context');
+  }
+
+  return true;
+}

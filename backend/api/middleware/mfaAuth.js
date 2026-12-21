@@ -15,6 +15,95 @@ import { MFA_JWT_SECRET, JWT_ALGORITHM } from '../../config/secrets.js';
 
 const MFA_SESSION_DURATION = 30 * 60 * 1000; // 30 minutes
 
+const GOVERNANCE_METRIC_NAME = 'mfa_governance_decisions_total';
+
+/**
+ * Normalize a governance identifier value into a safe metric label.
+ * Missing/empty identifiers are reported as 'none' so labels stay bounded.
+ */
+function normalizeGovernanceId(value) {
+  if (value === undefined || value === null) return 'none';
+  const str = String(value).trim();
+  if (!str) return 'none';
+  return str.slice(0, 128);
+}
+
+/**
+ * Extract policy, approval, dispute, and audit identifiers from the request
+ * (headers, body, params) into a normalized governance context object.
+ */
+export function extractGovernanceContext(req) {
+  const headers = req?.headers || {};
+  const body = req?.body || {};
+  const params = req?.params || {};
+
+  const pick = (...candidates) => {
+    for (const candidate of candidates) {
+      if (candidate !== undefined && candidate !== null && String(candidate).trim() !== '') {
+        return normalizeGovernanceId(candidate);
+      }
+    }
+    return 'none';
+  };
+
+  return {
+    policyId: pick(
+      headers['x-governance-policy-id'],
+      headers['x-policy-id'],
+      body.policyId,
+      params.policyId,
+    ),
+    approvalId: pick(
+      headers['x-governance-approval-id'],
+      headers['x-approval-id'],
+      body.approvalId,
+      params.approvalId,
+    ),
+    disputeId: pick(
+      headers['x-governance-dispute-id'],
+      headers['x-dispute-id'],
+      body.disputeId,
+      params.disputeId,
+    ),
+    auditId: pick(
+      headers['x-governance-audit-id'],
+      headers['x-audit-id'],
+      body.auditId,
+      params.auditId,
+    ),
+  };
+}
+
+/**
+ * Emit a structured governance metrics counter for the MFA governance path.
+ * Labels: outcome (decision|rejection|recovery), reason, method.
+ */
+function emitGovernanceMetric({ outcome, reason, method, governanceContext }) {
+  const labels = {
+    outcome,
+    reason,
+    method: method || 'none',
+    policy_id: governanceContext?.policyId || 'none',
+    approval_id: governanceContext?.approvalId || 'none',
+    dispute_id: governanceContext?.disputeId || 'none',
+    audit_id: governanceContext?.auditId || 'none',
+  };
+
+  try {
+    if (typeof cache?.incrementMetric === 'function') {
+      cache.incrementMetric(GOVERNANCE_METRIC_NAME, labels);
+    } else if (typeof cache?.recordMetric === 'function') {
+      cache.recordMetric(GOVERNANCE_METRIC_NAME, labels);
+    }
+  } catch (metricError) {
+    // Metrics must never break the governance path.
+    console.error('[MFA Middleware] Failed to emit governance metric:', metricError);
+  }
+
+  console.info('[MFA Governance]', JSON.stringify({ metric: GOVERNANCE_METRIC_NAME, ...labels }));
+}
+=======
+
 /**
  * Middleware to require MFA verification for sensitive operations
  *
@@ -23,9 +112,18 @@ const MFA_SESSION_DURATION = 30 * 60 * 1000; // 30 minutes
  *   router.patch('/admin/settings', authMiddleware, requireMfa, adminController.updateSettings)
  */
 export async function requireMfa(req, res, next) {
+  const governanceContext = extractGovernanceContext(req);
+  req.governanceContext = governanceContext;
+
   try {
     // User must be authenticated first
     if (!req.user || !req.user.address) {
+      emitGovernanceMetric({
+        outcome: 'rejection',
+        reason: 'missing_authentication',
+        method: 'none',
+        governanceContext,
+      });
       return res.status(401).json({
         error: 'Authentication required',
         mfaRequired: false,
@@ -37,6 +135,12 @@ export async function requireMfa(req, res, next) {
     const tenantId = req.tenant?.id || req.user.tenantId;
 
     if (!userId) {
+      emitGovernanceMetric({
+        outcome: 'rejection',
+        reason: 'missing_user_id',
+        method: 'none',
+        governanceContext,
+      });
       return res.status(401).json({
         error: 'User ID not found in token',
         mfaRequired: false,
@@ -44,20 +148,76 @@ export async function requireMfa(req, res, next) {
     }
 
     // Check if user requires MFA
-    const mfaRequired = await mfaService.requiresMfa(userId, tenantId);
+    let mfaRequired;
+    try {
+      mfaRequired = await mfaService.requiresMfa(userId, tenantId);
+    } catch (dependencyError) {
+      emitGovernanceMetric({
+        outcome: 'recovery',
+        reason: 'mfa_service_failure',
+        method: 'none',
+        governanceContext,
+      });
+      console.error('[MFA Middleware] Dependency failure (mfaService.requiresMfa):', {
+        error: dependencyError,
+        governanceContext,
+      });
+      return res.status(500).json({ error: 'Internal server error during MFA verification' });
+    }
 
     if (!mfaRequired) {
       // MFA not required for this user, proceed
+      emitGovernanceMetric({
+        outcome: 'decision',
+        reason: 'mfa_not_required',
+        method: 'none',
+        governanceContext,
+      });
       return next();
     }
 
     // Check if user has completed MFA in this session
     const mfaSessionKey = `mfa:session:${userId}`;
-    const mfaSession = await cache.get(mfaSessionKey);
+    let mfaSession;
+    try {
+      mfaSession = await cache.get(mfaSessionKey);
+    } catch (dependencyError) {
+      emitGovernanceMetric({
+        outcome: 'recovery',
+        reason: 'cache_get_failure',
+        method: 'none',
+        governanceContext,
+      });
+      console.error('[MFA Middleware] Dependency failure (cache.get):', {
+        error: dependencyError,
+        governanceContext,
+      });
+      return res.status(500).json({ error: 'Internal server error during MFA verification' });
+    }
 
     if (mfaSession && mfaSession.verified) {
       // Valid MFA session exists, extend it
-      await cache.set(mfaSessionKey, mfaSession, MFA_SESSION_DURATION / 1000);
+      try {
+        await cache.set(mfaSessionKey, mfaSession, MFA_SESSION_DURATION / 1000);
+      } catch (dependencyError) {
+        emitGovernanceMetric({
+          outcome: 'recovery',
+          reason: 'cache_set_failure',
+          method: mfaSession.method || 'none',
+          governanceContext,
+        });
+        console.error('[MFA Middleware] Dependency failure (cache.set):', {
+          error: dependencyError,
+          governanceContext,
+        });
+        return res.status(500).json({ error: 'Internal server error during MFA verification' });
+      }
+      emitGovernanceMetric({
+        outcome: 'decision',
+        reason: 'cached_session_valid',
+        method: mfaSession.method || 'none',
+        governanceContext,
+      });
       return next();
     }
 
@@ -65,6 +225,12 @@ export async function requireMfa(req, res, next) {
     const mfaToken = req.headers['x-mfa-token'];
 
     if (!mfaToken) {
+      emitGovernanceMetric({
+        outcome: 'rejection',
+        reason: 'missing_mfa_token',
+        method: 'none',
+        governanceContext,
+      });
       return res.status(403).json({
         error: 'MFA verification required',
         mfaRequired: true,
@@ -78,6 +244,13 @@ export async function requireMfa(req, res, next) {
     try {
       mfaPayload = jwt.verify(mfaToken, MFA_JWT_SECRET, { algorithms: [JWT_ALGORITHM] });
     } catch (err) {
+      const reason = err?.name === 'TokenExpiredError' ? 'expired_mfa_token' : 'invalid_mfa_token';
+      emitGovernanceMetric({
+        outcome: 'rejection',
+        reason,
+        method: 'none',
+        governanceContext,
+      });
       return res.status(403).json({
         error: 'Invalid or expired MFA token',
         mfaRequired: true,
@@ -87,6 +260,12 @@ export async function requireMfa(req, res, next) {
 
     // Validate MFA token matches user
     if (mfaPayload.userId !== userId || mfaPayload.type !== 'mfa') {
+      emitGovernanceMetric({
+        outcome: 'rejection',
+        reason: 'mismatched_mfa_token',
+        method: mfaPayload.method || 'none',
+        governanceContext,
+      });
       return res.status(403).json({
         error: 'Invalid MFA token',
         mfaRequired: true,
@@ -94,25 +273,52 @@ export async function requireMfa(req, res, next) {
     }
 
     // Create MFA session
-    await cache.set(
-      mfaSessionKey,
-      {
-        verified: true,
-        userId,
-        tenantId,
-        method: mfaPayload.method,
-        verifiedAt: new Date().toISOString(),
-      },
-      MFA_SESSION_DURATION / 1000,
-    );
+    try {
+      await cache.set(
+        mfaSessionKey,
+        {
+          verified: true,
+          userId,
+          tenantId,
+          method: mfaPayload.method,
+          verifiedAt: new Date().toISOString(),
+        },
+        MFA_SESSION_DURATION / 1000,
+      );
+    } catch (dependencyError) {
+      emitGovernanceMetric({
+        outcome: 'recovery',
+        reason: 'cache_set_failure',
+        method: mfaPayload.method || 'none',
+        governanceContext,
+      });
+      console.error('[MFA Middleware] Dependency failure (cache.set):', {
+        error: dependencyError,
+        governanceContext,
+      });
+      return res.status(500).json({ error: 'Internal server error during MFA verification' });
+    }
 
     // Attach MFA info to request
     req.mfaVerified = true;
     req.mfaMethod = mfaPayload.method;
 
+    emitGovernanceMetric({
+      outcome: 'decision',
+      reason: 'mfa_verified',
+      method: mfaPayload.method || 'none',
+      governanceContext,
+    });
+
     next();
   } catch (error) {
-    console.error('[MFA Middleware] Error:', error);
+    emitGovernanceMetric({
+      outcome: 'recovery',
+      reason: 'unexpected_error',
+      method: 'none',
+      governanceContext,
+    });
+    console.error('[MFA Middleware] Error:', { error, governanceContext });
     return res.status(500).json({ error: 'Internal server error during MFA verification' });
   }
 }
@@ -189,4 +395,5 @@ export default {
   requireMfaForHighValue,
   checkMfaStatus,
   generateMfaToken,
+  extractGovernanceContext,
 };
